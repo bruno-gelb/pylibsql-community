@@ -11,8 +11,10 @@ default), `authToken` for the token, `mode=ro` for a read-only connection. Witho
 dialect is SQLAlchemy's own pysqlite one.
 
 On a server connection the dialect doesn't add the `regexp` and `floor` functions in Python (the server has both), turns
-foreign keys off (the server has them on, SQLite off), pools connections in a `QueuePool` and reads the SQLite version
-from the server.
+foreign keys off (the server has them on, SQLite off) unless it is read-only, pools connections in a `QueuePool` and
+reads the SQLite version from the server.
+
+A read-only token needs `mode=ro` in the URL: the server refuses such a token the PRAGMA that turns foreign keys off.
 """
 
 from collections.abc import Callable
@@ -86,7 +88,11 @@ class SQLiteDialect_libsql(SQLiteDialect_pysqlite):
             # the server turns foreign keys on, SQLite has them off: off, as with pysqlite, so code written for
             # sqlite:// runs the same (Alembic's batch mode drops tables that others refer to). A "connect" listener
             # that turns them on runs after this, as with SQLite.
-            dbapi_connection.execute("PRAGMA foreign_keys = OFF")
+            # Not with mode=ro: foreign keys only matter for writes, and the server refuses the PRAGMA to a read-only
+            # token. Such a token without mode=ro fails here, on purpose: the server's refusal doesn't say whether the
+            # token is read-only or writes are blocked for now, and going on would leave foreign keys on unnoticed.
+            if not dbapi_connection._read_only:
+                dbapi_connection.execute("PRAGMA foreign_keys = OFF")
 
         return connect
 
@@ -110,6 +116,13 @@ class SQLiteDialect_libsql(SQLiteDialect_pysqlite):
         self.insert_returning = self.update_returning = self.delete_returning = returning
         if version < (3, 32, 0):
             self.insertmanyvalues_max_parameters = 999
+
+    def get_isolation_level(self, dbapi_connection: Any) -> Any:
+        if not isinstance(dbapi_connection, Connection):
+            return super().get_isolation_level(dbapi_connection)
+        # always SERIALIZABLE (see set_isolation_level), so don't ask: SQLAlchemy reads it on an engine's first
+        # connection, and libsql-server refuses PRAGMA read_uncommitted to a read-only token, even to read it
+        return "SERIALIZABLE"
 
     def set_isolation_level(self, dbapi_connection: Any, level: Any) -> None:
         if not isinstance(dbapi_connection, Connection):

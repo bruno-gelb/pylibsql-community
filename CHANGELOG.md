@@ -5,6 +5,14 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- The SQLAlchemy dialect connects with a read-only token when the URL has `mode=ro`: on such a connection it no longer
+  runs `PRAGMA foreign_keys = OFF`, which the server refuses to the token. Without `mode=ro`, a read-only token is
+  still refused on connect.
+- The dialect no longer asks a server for `PRAGMA read_uncommitted`: the isolation level there is always
+  `SERIALIZABLE`.
+
 ## [0.2.0] - 2026-12-11
 
 The SQLAlchemy dialect: SQLAlchemy, SQLModel and Alembic apps move to a libSQL server by changing the URL.
