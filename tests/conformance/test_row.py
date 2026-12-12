@@ -104,6 +104,7 @@ def test_connection_keeps_the_factory_it_was_given(db: AnyConnection) -> None:
     assert db.cursor().row_factory is sqlite3.Row
 
 
+@pytest.mark.blocking_only("the test's cursor is not an AsyncCursor but a wrapper")
 def test_constructor(db: AnyConnection) -> None:
     cursor = db.execute("SELECT 1 AS a")
     row = pylibsql.Row(cursor, (1,))

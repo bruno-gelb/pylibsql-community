@@ -104,6 +104,7 @@ def test_thread_is_checked_before_closed(connection: AnyConnection) -> None:
     assert "thread" in str(raised)
 
 
+@pytest.mark.blocking_only("no check_same_thread=False there")
 def test_check_same_thread_false(connect: Connect) -> None:
     connection = connect(autocommit=True, check_same_thread=False)
     connection.execute("CREATE TABLE t (x)")
@@ -118,6 +119,7 @@ def test_check_same_thread_false(connect: Connect) -> None:
     assert in_another_thread(connection.close) is None
 
 
+@pytest.mark.blocking_only("no check_same_thread=False there")
 def test_connection_opened_in_one_thread_used_in_another(connect: Connect) -> None:
     """The pattern of a threaded web server: a connection opened in one worker thread and used in another."""
     opened: list[AnyConnection] = []

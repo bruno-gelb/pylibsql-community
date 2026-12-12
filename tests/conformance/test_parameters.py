@@ -122,13 +122,14 @@ def test_named_placeholders_with_a_sequence(db: AnyConnection, sql: str, message
 
 
 @pytest.mark.skipif(sys.version_info >= (3, 14), reason="an error since 3.14: the test above")
-def test_named_placeholders_with_a_sequence_before_3_14(db: AnyConnection) -> None:
+def test_named_placeholders_with_a_sequence_before_3_14(db: AnyConnection, api: str) -> None:
     db.execute("CREATE TABLE t (a, b)")
     message = r"^Binding 1 \(':a'\) is a named parameter, .* Starting with Python 3.14 an sqlite3.ProgrammingError"
     with pytest.warns(DeprecationWarning, match=message) as caught:
         assert db.execute("SELECT :a, @b, :a", (1, "x")).fetchall() == [(1, "x", 1)]
     assert [str(warning.message)[:16] for warning in caught] == ["Binding 1 (':a')", "Binding 2 ('@b')"]
-    assert caught[0].filename == __file__
+    if api != "async":  # there the test doesn't await it itself; see tests/unit/test_async.py
+        assert caught[0].filename == __file__
     with pytest.warns(DeprecationWarning, match=message):
         db.executemany("INSERT INTO t VALUES (:a, :b)", [(1, 2), (3, 4)])
     assert db.execute("SELECT a, b FROM t ORDER BY a").fetchall() == [(1, 2), (3, 4)]

@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import operator
 import sqlite3
 import threading
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from types import TracebackType
-from typing import Any, Literal, Self
+from typing import Any, Literal, NamedTuple, Self
 
 from pylibsql import _errors as errors
 from pylibsql import _hrana as hrana
-from pylibsql._cursor import Cursor, Parameters, is_dml
+from pylibsql._cursor import AsyncCursor, Cursor, Parameters, is_dml
 from pylibsql._params import expand
-from pylibsql._stream import Stream
+from pylibsql._steps import Steps, arun, run
+from pylibsql._stream import AsyncStream, BaseStream, Stream
 
 type Autocommit = bool | int  # True, False or sqlite3.LEGACY_TRANSACTION_CONTROL
 
@@ -25,7 +27,7 @@ _DBCONFIG_OPS = {getattr(sqlite3, name): name for name in dir(sqlite3) if name.s
 def _unsupported(name: str, reason: str) -> Callable[..., Any]:
     """A sqlite3.Connection method a server can't provide: it raises NotSupportedError, saying why."""
 
-    def method(self: Connection, *args: object, **kwargs: object) -> Any:
+    def method(self: BaseConnection, *args: object, **kwargs: object) -> Any:
         self._check_open()
         raise sqlite3.NotSupportedError(f"{name}() is not available on a remote libSQL connection: {reason}")
 
@@ -55,8 +57,18 @@ def check_isolation_level(value: object) -> str | None:
     return level
 
 
-class Connection:
-    """A connection to a database on a libSQL server.
+class Run(NamedTuple):
+    """Requests to run on the connection's stream: the arguments of `Stream.run`."""
+
+    requests: Sequence[hrana.Json]
+    session: bool
+
+
+type ConnectionSteps[Result] = Steps[Run, list[hrana.StreamResult], Result]
+
+
+class BaseConnection:
+    """What `Connection` and `AsyncConnection` share: the state, and the logic as steps (see `_steps.py`).
 
     Statements run on the server, on the connection's own stream (see `_stream.py`), so a transaction begun with
     `BEGIN IMMEDIATE` in one call is still open in the next.
@@ -89,7 +101,7 @@ class Connection:
 
     def __init__(
         self,
-        stream: Stream,
+        stream: BaseStream,
         *,
         autocommit: Autocommit = sqlite3.LEGACY_TRANSACTION_CONTROL,
         isolation_level: str | None = "",
@@ -111,19 +123,27 @@ class Connection:
         self._closed = False
 
     @property
-    def autocommit(self) -> Autocommit:
+    def in_transaction(self) -> bool:
+        """Whether a transaction is open, as of the last statement."""
+        self._check_closed()
+        return self._stream.in_transaction or self._pending_begin
+
+    def _get_autocommit(self) -> Autocommit:
         self._check_open()
         return self._autocommit
 
-    @autocommit.setter
-    def autocommit(self, value: Autocommit) -> None:
+    def _get_isolation_level(self) -> str | None:
+        self._check_closed()
+        return self._isolation_level
+
+    def _set_autocommit(self, value: Autocommit) -> ConnectionSteps[None]:
         """As in sqlite3: True commits an open transaction, False opens one, LEGACY_TRANSACTION_CONTROL leaves
         whatever is open as it is."""
         self._check_open()
         value = check_autocommit(value)
         if value is True:
             if self._stream.in_transaction:
-                self._run_plain("COMMIT")
+                yield from self._run_plain("COMMIT")
             elif self._pending_begin:
                 self._trace_sql("COMMIT")  # sqlite3 commits the transaction it holds open
             self._pending_begin = False
@@ -133,97 +153,38 @@ class Connection:
                 self._trace_sql("BEGIN")
         elif self._pending_begin:
             # leaving False mode: its transaction is a real one from now on (traced already, when it began)
-            self._run_plain("BEGIN", trace=False)
+            yield from self._run_plain("BEGIN", trace=False)
             self._pending_begin = False
         self._autocommit = value
 
-    @autocommit.deleter
-    def autocommit(self) -> None:
-        raise AttributeError("cannot delete autocommit attribute")
-
-    @property
-    def isolation_level(self) -> str | None:
-        self._check_closed()
-        return self._isolation_level
-
-    @isolation_level.setter
-    def isolation_level(self, value: str | None) -> None:
+    def _set_isolation_level(self, value: str | None) -> ConnectionSteps[None]:
         """As in sqlite3: setting None commits an open transaction first."""
         self._check_open()
         level = check_isolation_level(value)
         if level is None:
-            self.commit()
+            yield from self._end("COMMIT")
         self._isolation_level = level
 
-    @isolation_level.deleter
-    def isolation_level(self) -> None:
-        raise AttributeError("cannot delete attribute")
-
-    @property
-    def in_transaction(self) -> bool:
-        """Whether a transaction is open, as of the last statement."""
-        self._check_closed()
-        return self._stream.in_transaction or self._pending_begin
-
-    def cursor(self, factory: Callable[[Connection], Cursor] = Cursor) -> Cursor:
-        self._check_open()
-        return factory(self)
-
-    def execute(self, sql: str, parameters: Parameters = (), /) -> Cursor:
-        return self.cursor().execute(sql, parameters)
-
-    def commit(self) -> None:
-        """Commit the open transaction. Nothing with `autocommit=True`, as in sqlite3: a transaction opened with an
-        explicit BEGIN there ends with an explicit COMMIT. With `autocommit=False` the next one opens right after."""
-        self._check_open()
-        self._end("COMMIT")
-
-    def rollback(self) -> None:
-        """Roll back the open transaction. Nothing with `autocommit=True`; with `autocommit=False` the next
-        transaction opens right after."""
-        self._check_open()
-        self._end("ROLLBACK")
-
-    def close(self) -> None:
-        """Close the connection without committing: an open transaction is rolled back (the server discards it
-        with the stream)."""
+    def _start_closing(self) -> bool:
+        """Mark the connection closed; False if it already was. The stream is closed next."""
         self._check_thread()
         if self._closed:
-            return
+            return False
         if self._autocommit is False:
             self._trace_sql("ROLLBACK")  # sqlite3 rolls back explicitly here; the server discards it with the stream
         self._closed = True
         self._pending_begin = False
-        self._stream.close()
+        return True
 
-    def __enter__(self) -> Self:
-        return self
-
-    def __exit__(
-        self, kind: type[BaseException] | None, value: BaseException | None, traceback: TracebackType | None
-    ) -> Literal[False]:
-        """Like sqlite3: commit on success, roll back on an exception; nothing at all with `autocommit=True`. The
-        connection stays open."""
+    def _exit(self, kind: type[BaseException] | None) -> ConnectionSteps[None]:
+        """The end of a `with` block on the connection."""
         self._check_open()
         if self._autocommit is not True:
-            if kind is None:
-                self.commit()
-            else:
-                self.rollback()
-        return False
+            yield from self._end("COMMIT" if kind is None else "ROLLBACK")
 
-    def executemany(self, sql: str, parameters: Iterable[Parameters], /) -> Cursor:
-        return self.cursor().executemany(sql, parameters)
-
-    def executescript(self, sql_script: str, /) -> Cursor:
-        return self.cursor().executescript(sql_script)
-
-    @property
-    def total_changes(self) -> int:
-        """Rows changed by INSERT, UPDATE and DELETE statements on this connection, as SQLite counts them. Counted
-        by the server per stream: it starts again from 0 when an expired stream is replaced."""
+    def _total_changes(self) -> ConnectionSteps[int]:
         self._check_open()
-        (result,) = self._run_with([], [_query("SELECT total_changes()")], internal=1)
+        (result,) = yield from self._run_with([], [_query("SELECT total_changes()")], internal=1)
         if isinstance(result, hrana.Error):
             raise errors.from_hrana(result)
         ((changes,),) = hrana.StmtResult.decode(result["result"]).rows
@@ -240,22 +201,19 @@ class Connection:
         self._check_open()
         self._trace = trace_callback
 
-    def getconfig(self, op: int, /) -> bool:
-        """Only `SQLITE_DBCONFIG_ENABLE_FKEY` on a server, read as `PRAGMA foreign_keys`."""
+    def _getconfig(self, op: int) -> ConnectionSteps[bool]:
         self._check_open()
         self._check_config(op)
-        (result,) = self._run_with([], [_query("PRAGMA foreign_keys")], internal=1)
+        (result,) = yield from self._run_with([], [_query("PRAGMA foreign_keys")], internal=1)
         if isinstance(result, hrana.Error):
             raise errors.from_hrana(result)
         ((enabled,),) = hrana.StmtResult.decode(result["result"]).rows
         return bool(enabled)
 
-    def setconfig(self, op: int, enable: bool = True, /) -> None:
-        """Only `SQLITE_DBCONFIG_ENABLE_FKEY` on a server, set as `PRAGMA foreign_keys`: like every session
-        setting, it is set again on a new stream when an expired one is replaced."""
+    def _setconfig(self, op: int, enable: bool) -> ConnectionSteps[None]:
         self._check_open()
         self._check_config(op)
-        self._run_plain(f"PRAGMA foreign_keys = {'ON' if enable else 'OFF'}", trace=False)
+        yield from self._run_plain(f"PRAGMA foreign_keys = {'ON' if enable else 'OFF'}", trace=False)
 
     def _check_config(self, op: int) -> None:
         op = operator.index(op)
@@ -291,14 +249,14 @@ class Connection:
     getlimit = _unsupported("getlimit", "the server's limits are set on the server")
     setlimit = _unsupported("setlimit", "the server's limits are set on the server")
 
-    def _run_statement(self, sql: str, request: hrana.Json) -> hrana.StreamResult:
+    def _run_statement(self, sql: str, request: hrana.Json) -> ConnectionSteps[hrana.StreamResult]:
         """Run one statement, preceded by the BEGIN the transaction mode calls for, in the same round trip."""
         begin = self._begin_for(sql)
-        self._refuse_writes(sql, begin)
-        (result,) = self._run_with(begin, [request])
+        yield from self._refuse_writes(sql, begin)
+        (result,) = yield from self._run_with(begin, [request])
         return result
 
-    def _refuse_writes(self, sql: str, begin: list[hrana.Json]) -> None:
+    def _refuse_writes(self, sql: str, begin: list[hrana.Json]) -> ConnectionSteps[None]:
         """On a read-only (`mode=ro`) connection, refuse a statement that writes, as SQLite does: with
         "attempt to write a readonly database". The server's `describe` says which statements write; its answer is
         kept per statement, so only the first run of each costs a round trip."""
@@ -307,7 +265,7 @@ class Connection:
         writes = self._writes.get(sql)
         if writes is None:
             self._check_open()
-            (described,) = self._stream.run([hrana.describe_request(sql)])
+            (described,) = yield from self._ask_server([hrana.describe_request(sql)])
             if isinstance(described, hrana.Error):
                 return  # the statement itself will fail, with the error it should
             writes = not described["result"]["is_readonly"]
@@ -316,13 +274,13 @@ class Connection:
             self._writes[sql] = writes
         if writes:
             if begin:  # sqlite3 has begun the transaction when the write fails
-                self._run_with(begin, [])
+                yield from self._run_with(begin, [])
             error = sqlite3.OperationalError("attempt to write a readonly database")
             error.sqlite_errorcode = sqlite3.SQLITE_READONLY
             error.sqlite_errorname = "SQLITE_READONLY"
             raise error
 
-    def _run_script(self, sql_script: str) -> list[hrana.StreamResult]:
+    def _run_script(self, sql_script: str) -> ConnectionSteps[list[hrana.StreamResult]]:
         """Run a script as sqlite3's executescript() does: in legacy mode an open transaction is committed first;
         nothing else is added. The script's own statements decide the rest."""
         prefix: list[hrana.Json] = []
@@ -331,11 +289,11 @@ class Connection:
         elif self._autocommit == sqlite3.LEGACY_TRANSACTION_CONTROL and self._stream.in_transaction:
             prefix = [_execute("COMMIT")]
         requests = [hrana.sequence_request(sql_script), _query("SELECT last_insert_rowid()")]
-        return self._run_with(prefix, requests, internal=1)
+        return (yield from self._run_with(prefix, requests, internal=1))
 
     def _run_with(
         self, prefix: list[hrana.Json], requests: list[hrana.Json], *, internal: int = 0
-    ) -> list[hrana.StreamResult]:
+    ) -> ConnectionSteps[list[hrana.StreamResult]]:
         """Run the requests after transaction control (`prefix`) in one round trip; raise if the prefix fails. The
         last `internal` requests are pylibsql's own, not traced."""
         self._check_open()
@@ -343,7 +301,7 @@ class Connection:
             return []
         # a PRAGMA after our BEGIN runs inside a transaction: not a session setting to replay
         sent = [*prefix, *requests]
-        results = self._stream.run(sent, session=not prefix)
+        results = yield from self._ask_server(sent, session=not prefix)
         if self._trace is not None:
             # the BEGIN that autocommit=False sends late was traced when sqlite3 would have sent it
             deferred = len(prefix) if self._autocommit is False and self._pending_begin else 0
@@ -355,6 +313,22 @@ class Connection:
             self._pending_begin = False
         return results[len(prefix) :]
 
+    def _ask_server(
+        self, requests: list[hrana.Json], *, session: bool = True
+    ) -> ConnectionSteps[list[hrana.StreamResult]]:
+        """Run the requests on the stream. The server may lose the transaction meanwhile: with the stream, if the call
+        fails as a whole (the connection broke, the stream expired, the task was cancelled), or because it held the
+        write lock too long. With `autocommit=False` the next one opens right away then: otherwise the statements that
+        follow would run, and commit, outside any."""
+        try:
+            results = yield Run(requests, session)
+        except BaseException:
+            self._pending_begin = self._autocommit is False
+            raise
+        if self._autocommit is False and any(map(_timed_out, results)):
+            self._pending_begin = True
+        return results
+
     def _begin_for(self, sql: str) -> list[hrana.Json]:
         if self._stream.in_transaction or self._autocommit is True:
             return []
@@ -364,7 +338,8 @@ class Connection:
             return [_execute(f"BEGIN {self._isolation_level}")]
         return []
 
-    def _end(self, statement: Literal["COMMIT", "ROLLBACK"]) -> None:
+    def _end(self, statement: Literal["COMMIT", "ROLLBACK"]) -> ConnectionSteps[None]:
+        self._check_open()
         if self._autocommit is True:
             return
         if self._autocommit is False:
@@ -373,15 +348,15 @@ class Connection:
             if self._pending_begin:
                 self._trace_sql(statement)  # what sqlite3 would have sent, for the trace callback
             else:
-                self._run_plain(statement)
+                yield from self._run_plain(statement)
             self._pending_begin = True
             self._trace_sql("BEGIN")
         elif self._stream.in_transaction:
-            self._run_plain(statement)
+            yield from self._run_plain(statement)
 
-    def _run_plain(self, sql: str, *, trace: bool = True) -> None:
+    def _run_plain(self, sql: str, *, trace: bool = True) -> ConnectionSteps[None]:
         """Run transaction control SQL as is, raising if it fails."""
-        (result,) = self._run_with([], [_execute(sql)], internal=0 if trace else 1)
+        (result,) = yield from self._run_with([], [_execute(sql)], internal=0 if trace else 1)
         if isinstance(result, hrana.Error):
             raise errors.from_hrana(result)
 
@@ -416,6 +391,228 @@ class Connection:
             )
 
 
+class Connection(BaseConnection):
+    """A connection to a database on a libSQL server, like `sqlite3.Connection`. See `BaseConnection` for how
+    transactions work."""
+
+    _stream: Stream
+
+    def __init__(
+        self,
+        stream: Stream,
+        *,
+        autocommit: Autocommit = sqlite3.LEGACY_TRANSACTION_CONTROL,
+        isolation_level: str | None = "",
+        check_same_thread: bool = True,
+        read_only: bool = False,
+    ) -> None:
+        super().__init__(
+            stream,
+            autocommit=autocommit,
+            isolation_level=isolation_level,
+            check_same_thread=check_same_thread,
+            read_only=read_only,
+        )
+
+    def _perform[Result](self, steps: ConnectionSteps[Result]) -> Result:
+        return run(steps, self._ask)
+
+    def _ask(self, asked: Run) -> list[hrana.StreamResult]:
+        return self._stream.run(asked.requests, session=asked.session)
+
+    @property
+    def autocommit(self) -> Autocommit:
+        return self._get_autocommit()
+
+    @autocommit.setter
+    def autocommit(self, value: Autocommit) -> None:
+        """As in sqlite3: True commits an open transaction, False opens one, LEGACY_TRANSACTION_CONTROL leaves
+        whatever is open as it is."""
+        self._perform(self._set_autocommit(value))
+
+    @autocommit.deleter
+    def autocommit(self) -> None:
+        raise AttributeError("cannot delete autocommit attribute")
+
+    @property
+    def isolation_level(self) -> str | None:
+        return self._get_isolation_level()
+
+    @isolation_level.setter
+    def isolation_level(self, value: str | None) -> None:
+        """As in sqlite3: setting None commits an open transaction first."""
+        self._perform(self._set_isolation_level(value))
+
+    @isolation_level.deleter
+    def isolation_level(self) -> None:
+        raise AttributeError("cannot delete attribute")
+
+    def cursor(self, factory: Callable[[Connection], Cursor] = Cursor) -> Cursor:
+        self._check_open()
+        return factory(self)
+
+    def execute(self, sql: str, parameters: Parameters = (), /) -> Cursor:
+        return self.cursor().execute(sql, parameters)
+
+    def executemany(self, sql: str, parameters: Iterable[Parameters], /) -> Cursor:
+        return self.cursor().executemany(sql, parameters)
+
+    def executescript(self, sql_script: str, /) -> Cursor:
+        return self.cursor().executescript(sql_script)
+
+    def commit(self) -> None:
+        """Commit the open transaction. Nothing with `autocommit=True`, as in sqlite3: a transaction opened with an
+        explicit BEGIN there ends with an explicit COMMIT. With `autocommit=False` the next one opens right after."""
+        self._perform(self._end("COMMIT"))
+
+    def rollback(self) -> None:
+        """Roll back the open transaction. Nothing with `autocommit=True`; with `autocommit=False` the next
+        transaction opens right after."""
+        self._perform(self._end("ROLLBACK"))
+
+    def close(self) -> None:
+        """Close the connection without committing: an open transaction is rolled back (the server discards it
+        with the stream)."""
+        if self._start_closing():
+            self._stream.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self, kind: type[BaseException] | None, value: BaseException | None, traceback: TracebackType | None
+    ) -> Literal[False]:
+        """Like sqlite3: commit on success, roll back on an exception; nothing at all with `autocommit=True`. The
+        connection stays open."""
+        self._perform(self._exit(kind))
+        return False
+
+    @property
+    def total_changes(self) -> int:
+        """Rows changed by INSERT, UPDATE and DELETE statements on this connection, as SQLite counts them. Counted
+        by the server per stream: it starts again from 0 when an expired stream is replaced."""
+        return self._perform(self._total_changes())
+
+    def getconfig(self, op: int, /) -> bool:
+        """Only `SQLITE_DBCONFIG_ENABLE_FKEY` on a server, read as `PRAGMA foreign_keys`."""
+        return self._perform(self._getconfig(op))
+
+    def setconfig(self, op: int, enable: bool = True, /) -> None:
+        """Only `SQLITE_DBCONFIG_ENABLE_FKEY` on a server, set as `PRAGMA foreign_keys`: like every session
+        setting, it is set again on a new stream when an expired one is replaced."""
+        self._perform(self._setconfig(op, enable))
+
+
+class AsyncConnection(BaseConnection):
+    """`Connection` for asyncio: the same behavior, with every call that waits for the server a coroutine.
+
+    What can't be awaited as an attribute is a method here: `set_autocommit()`, `set_isolation_level()` and
+    `total_changes()`.
+
+    Tasks may share a connection: each call runs whole before the next one starts. They share its transaction too, so
+    give each task that runs one a connection of its own. Only the thread that opened a connection may use it.
+    """
+
+    _stream: AsyncStream
+
+    def __init__(
+        self,
+        stream: AsyncStream,
+        *,
+        autocommit: Autocommit = sqlite3.LEGACY_TRANSACTION_CONTROL,
+        isolation_level: str | None = "",
+        read_only: bool = False,
+    ) -> None:
+        super().__init__(stream, autocommit=autocommit, isolation_level=isolation_level, read_only=read_only)
+        self._lock = asyncio.Lock()
+
+    async def _perform[Result](self, steps: ConnectionSteps[Result]) -> Result:
+        """One call at a time, not only one request: a call may take several, and decides what to send (a BEGIN or
+        not) by what the one before left."""
+        self._check_thread()  # before the lock, which is not safe between threads
+        async with self._lock:
+            return await arun(steps, self._ask)
+
+    async def _ask(self, asked: Run) -> list[hrana.StreamResult]:
+        return await self._stream.run(asked.requests, session=asked.session)
+
+    @property
+    def autocommit(self) -> Autocommit:
+        """Read-only: changing it may take a round trip, so that is `await set_autocommit(...)`."""
+        return self._get_autocommit()
+
+    async def set_autocommit(self, value: Autocommit) -> None:
+        """What setting `autocommit` does in sqlite3: True commits an open transaction, False opens one,
+        LEGACY_TRANSACTION_CONTROL leaves whatever is open as it is."""
+        await self._perform(self._set_autocommit(value))
+
+    @property
+    def isolation_level(self) -> str | None:
+        """Read-only: changing it may take a round trip, so that is `await set_isolation_level(...)`."""
+        return self._get_isolation_level()
+
+    async def set_isolation_level(self, value: str | None) -> None:
+        """What setting `isolation_level` does in sqlite3: None commits an open transaction first."""
+        await self._perform(self._set_isolation_level(value))
+
+    def cursor(self, factory: Callable[[AsyncConnection], AsyncCursor] = AsyncCursor) -> AsyncCursor:
+        """Not a coroutine: it sends nothing."""
+        self._check_open()
+        return factory(self)
+
+    async def execute(self, sql: str, parameters: Parameters = (), /) -> AsyncCursor:
+        return await self.cursor().execute(sql, parameters)
+
+    async def executemany(self, sql: str, parameters: Iterable[Parameters], /) -> AsyncCursor:
+        return await self.cursor().executemany(sql, parameters)
+
+    async def executescript(self, sql_script: str, /) -> AsyncCursor:
+        return await self.cursor().executescript(sql_script)
+
+    async def commit(self) -> None:
+        """See `Connection.commit`."""
+        await self._perform(self._end("COMMIT"))
+
+    async def rollback(self) -> None:
+        """See `Connection.rollback`."""
+        await self._perform(self._end("ROLLBACK"))
+
+    async def close(self) -> None:
+        """Close the connection without committing, once the call that is running on it, if any, is done: an open
+        transaction is rolled back (the server discards it with the stream)."""
+        self._check_thread()
+        async with self._lock:
+            if self._start_closing():
+                await self._stream.close()
+
+    async def aclose(self) -> None:
+        """`close()`, by the name `contextlib.aclosing()` calls."""
+        await self.close()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(
+        self, kind: type[BaseException] | None, value: BaseException | None, traceback: TracebackType | None
+    ) -> Literal[False]:
+        """Like `with connection:` in sqlite3: commit on success, roll back on an exception (a cancelled task too);
+        nothing at all with `autocommit=True`. The connection stays open."""
+        await self._perform(self._exit(kind))
+        return False
+
+    async def total_changes(self) -> int:
+        """See `Connection.total_changes`."""
+        return await self._perform(self._total_changes())
+
+    async def getconfig(self, op: int, /) -> bool:
+        """See `Connection.getconfig`."""
+        return await self._perform(self._getconfig(op))
+
+    async def setconfig(self, op: int, enable: bool = True, /) -> None:
+        """See `Connection.setconfig`."""
+        await self._perform(self._setconfig(op, enable))
+
+
 def _statements_run(request: hrana.Json, result: hrana.StreamResult) -> Iterator[str]:
     """The statements of a request that ran on the server, as sqlite3 traces them: with their parameters."""
     match request["type"]:
@@ -431,6 +628,17 @@ def _statements_run(request: hrana.Json, result: hrana.StreamResult) -> Iterator
                     yield _expanded(step["stmt"])
         case "sequence" if not isinstance(result, hrana.Error):
             yield from _split_script(request["sql"])
+
+
+def _timed_out(result: hrana.StreamResult) -> bool:
+    """Whether the server rolled the transaction back for holding the write lock too long."""
+    if isinstance(result, hrana.Error):
+        return result.code == "TRANSACTION_TIMEOUT"
+    if result["type"] != "batch":
+        return False
+    return any(
+        error is not None and error.get("code") == "TRANSACTION_TIMEOUT" for error in result["result"]["step_errors"]
+    )
 
 
 def _ran(result: hrana.StreamResult) -> bool:

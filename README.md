@@ -8,7 +8,7 @@
 [![coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fbruno-gelb%2Fpylibsql-community%2Fbadges%2Fcoverage.json)](https://github.com/bruno-gelb/pylibsql-community/actions/workflows/ci.yml?query=branch%3Amain)
 
 A pure-Python, `sqlite3`-compatible DB-API 2.0 driver for [libSQL](https://github.com/tursodatabase/libsql) servers
-over the Hrana protocol (HTTP), with a SQLAlchemy dialect.
+over the Hrana protocol (HTTP), with an async API and a SQLAlchemy dialect.
 
 Swap the import and keep the code: `pylibsql.connect()` takes a libSQL server URL or a local file, the connection
 behaves like `sqlite3`'s, and the exceptions are `sqlite3`'s own classes, so `except sqlite3.IntegrityError` keeps
@@ -89,6 +89,48 @@ The three modes of `sqlite3` (Python 3.12+) work the same:
 `with connection:` commits or rolls back as in `sqlite3`. A transaction stays open across calls: a `BEGIN IMMEDIATE`
 in one `execute()` holds the write lock for the next ones. On a server, it holds it for at most 5 seconds (see
 [below](#what-behaves-differently)).
+
+## Async
+
+`aconnect()` opens the same connection for asyncio. The calls that wait for the server are awaited, on
+`httpx.AsyncClient`, with no threads behind them; the behavior, transactions and exceptions are the same, and the test
+suite runs the same `sqlite3` tests on both.
+
+```python
+import asyncio
+from contextlib import aclosing
+
+import pylibsql
+
+
+async def main():
+    async with aclosing(await pylibsql.aconnect("http://127.0.0.1:8080")) as db:
+        await db.execute("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT)")
+        async with db:  # commits, or rolls back on an exception
+            await db.executemany("INSERT INTO users (name) VALUES (?)", [("ada",), ("grace",)])
+        cursor = await db.execute("SELECT id, name FROM users")
+        async for id, name in cursor:
+            print(id, name)
+
+
+asyncio.run(main())
+```
+
+- **`async with db:` ends the transaction, not the connection**, like `with db:` in `sqlite3`. `aclosing()` closes the
+  connection, or `await db.close()`.
+- **Methods instead of attributes**, where `sqlite3`'s attribute would take a round trip: `await
+  db.set_autocommit(...)`, `await db.set_isolation_level(...)` and `await db.total_changes()`. `autocommit` and
+  `isolation_level` can still be read.
+- **Not coroutines**, since they send nothing: `db.cursor()` and `db.set_trace_callback()`. Fetching is a coroutine
+  (`await cursor.fetchone()`).
+- **Tasks can share a connection**: each call runs whole before the next one starts. They share its transaction too,
+  so give a task that runs a transaction a connection of its own. Only the thread that opened a connection may use it.
+- **A cancelled call** (`asyncio.timeout()`, a client that went away) rolls back the open transaction: the server drops
+  it with the request, write lock included. The statement itself may have run, if it was outside a transaction. The
+  connection stays usable.
+- **Server URLs only**: a local path raises `NotSupportedError`, since stdlib `sqlite3` would block the event loop.
+- **Connections share one pool of HTTP connections** per event loop, closed when `asyncio.run()` ends. Pass
+  `http_client=` an `httpx.AsyncClient` of your own to use another. Only asyncio is supported, not Trio.
 
 ## Threads
 

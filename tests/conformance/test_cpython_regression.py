@@ -136,6 +136,7 @@ def test_pragma_autocommit(con: AnyConnection) -> None:
     assert cur.fetchone() == (4096,)
 
 
+@pytest.mark.blocking_only("a parameter generator can't await the cursor")
 def test_recursive_cursor_use(con: AnyConnection) -> None:
     cur = con.cursor()
     cur.execute("create table a (bar)")

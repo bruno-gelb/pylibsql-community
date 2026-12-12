@@ -343,3 +343,20 @@ def test_calls_from_many_threads_never_overlap() -> None:
 )
 def test_session_pragma(sql: str, expected: tuple[str, str] | None) -> None:
     assert session_pragma(sql) == expected
+
+
+def test_an_interrupted_call_drops_the_stream() -> None:
+    """Ctrl+C while waiting: the answer with the next baton never came, and the last one is used up."""
+
+    def interrupt(call: Call) -> hrana.PipelineResponse:
+        raise KeyboardInterrupt
+
+    transport = FakeTransport()
+    stream = Stream(transport, URL)
+    stream.run([execute("BEGIN")])
+    transport.replies = [interrupt]
+    with pytest.raises(KeyboardInterrupt):
+        stream.run([execute("SELECT 1")])
+    assert not stream.in_transaction
+    stream.run([execute("SELECT 2")])
+    assert transport.calls[-1].baton is None
