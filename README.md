@@ -8,7 +8,7 @@
 [![coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fbruno-gelb%2Fpylibsql-community%2Fbadges%2Fcoverage.json)](https://github.com/bruno-gelb/pylibsql-community/actions/workflows/ci.yml?query=branch%3Amain)
 
 A pure-Python, `sqlite3`-compatible DB-API 2.0 driver for [libSQL](https://github.com/tursodatabase/libsql) servers
-over the Hrana protocol (HTTP), with an async API and a SQLAlchemy dialect.
+over the Hrana protocol (HTTP), with an async API and SQLAlchemy dialects, sync and async.
 
 Swap the import and keep the code: `pylibsql.connect()` takes a libSQL server URL or a local file, the connection
 behaves like `sqlite3`'s, and the exceptions are `sqlite3`'s own classes, so `except sqlite3.IntegrityError` keeps
@@ -24,7 +24,7 @@ On PyPI as `pylibsql-community`, imported as `pylibsql`. Python 3.12 or newer; t
 
 ```sh
 pip install pylibsql-community
-pip install 'pylibsql-community[sqlalchemy]'   # with the SQLAlchemy dialect
+pip install 'pylibsql-community[sqlalchemy]'   # with the SQLAlchemy dialects
 ```
 
 ## Usage
@@ -202,6 +202,41 @@ engine = create_engine("sqlite+libsql:///app.db")  # a local file, through stdli
   the same URLs. With both installed, either one may win: uninstall the other, or pick this one with
   `sqlalchemy.dialects.registry.register("sqlite.libsql", "pylibsql.sqlalchemy", "SQLiteDialect_libsql")`.
 
+### Async SQLAlchemy
+
+`sqlite+aiolibsql://` URLs work in `create_async_engine()`, on [`aconnect()`](#async), for `AsyncSession`, SQLModel's
+async session and Alembic's `async` template. The same extra installs it:
+
+```python
+import asyncio
+
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+
+engine = create_async_engine("sqlite+aiolibsql://127.0.0.1:8080")
+
+
+async def main():
+    async with AsyncSession(engine) as session:
+        print((await session.execute(text("SELECT sqlite_version()"))).scalar_one())
+    await engine.dispose()
+
+
+asyncio.run(main())
+```
+
+- **URLs** take the same parameters as `sqlite+libsql://`: `secure=true`, `authToken`, `mode=ro`. What is said above
+  about read-only tokens, foreign keys, isolation levels and the server's functions holds here too.
+- **Local files**: `sqlite+aiolibsql:///app.db` opens one with [aiosqlite](https://pypi.org/project/aiosqlite/), as
+  SQLAlchemy's `sqlite+aiosqlite` does, so an app moves between a file and a server by changing its URL. Install
+  `aiosqlite` for that; a server doesn't need it.
+- **Connections are pooled** in an `AsyncAdaptedQueuePool`. `check_same_thread`, which many apps pass for SQLite, is
+  accepted and changes nothing on a server.
+- **`connect` listeners** go on `engine.sync_engine`, and get a blocking connection (`cursor()`, `execute()`), as with
+  SQLAlchemy's other async dialects. Its `driver_connection` is the `pylibsql.AsyncConnection`.
+- **`stream()`** works, but the rows still come from the server all at once.
+- **A cancelled request** rolls back its transaction, and the server frees the write lock at once.
+
 ## Differences from sqlite3
 
 A local path or a `file:` URI opens stdlib `sqlite3` itself, so everything below is about server URLs only. The test
@@ -294,7 +329,7 @@ schema PRAGMAs (`table_info`, `table_xinfo`, `index_list`, `foreign_key_list`, `
 uv sync
 docker compose up -d   # for the tests: a libsql-server on 127.0.0.1:8080, and one with auth on 8081
 uv run pytest
-(cd compliance && uv run pytest)   # SQLAlchemy's dialect compliance suite, a pytest run of its own
+(cd compliance && uv run pytest)   # SQLAlchemy's dialect compliance suite; the async one is in CONTRIBUTING.md
 pre-commit install     # gitleaks, ruff and ty on every commit
 ```
 

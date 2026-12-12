@@ -4,6 +4,7 @@ Batch mode is how Alembic alters a SQLite table: it creates a copy with the new 
 old table and renames the copy, all in the migration's transaction. Every step of that runs here against the server.
 """
 
+import io
 import textwrap
 from collections.abc import Iterator
 from pathlib import Path
@@ -107,9 +108,19 @@ def alembic_url(server_url: str) -> str:
     return f"sqlite+libsql://{server_url.removeprefix('http://')}"
 
 
-@pytest.fixture
-def config(server_url: str, tmp_path: Path) -> Config:
-    """An Alembic project with two migrations, the second of them in batch mode."""
+@pytest.fixture(params=["sync", "async"])
+def config(server_url: str, tmp_path: Path, request: pytest.FixtureRequest) -> Config:
+    """An Alembic project with two migrations, the second of them in batch mode; with an engine of its own, or made by
+    `alembic init --template async`, as it comes."""
+    if request.param == "async":
+        project = tmp_path / "project"
+        config = Config(tmp_path / "alembic.ini", stdout=io.StringIO())
+        command.init(config, str(project), template="async")
+        (project / "versions" / "0001_create.py").write_text(CREATE)
+        (project / "versions" / "0002_alter.py").write_text(ALTER)
+        config.set_main_option("script_location", str(project))
+        config.set_main_option("sqlalchemy.url", alembic_url(server_url).replace("libsql", "aiolibsql"))
+        return config
     (tmp_path / "versions").mkdir()
     (tmp_path / "env.py").write_text(textwrap.dedent(ENV))
     (tmp_path / "versions" / "0001_create.py").write_text(CREATE)
