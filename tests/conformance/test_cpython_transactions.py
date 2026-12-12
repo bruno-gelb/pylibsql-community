@@ -251,6 +251,7 @@ def test_autocommit_setget(connect: Connect, mode: bool | int) -> None:
     assert cx.autocommit == mode
 
 
+@pytest.mark.blocking_only("autocommit is read-only there")
 def test_autocommit_delete(connect: Connect, backend: str) -> None:
     if backend != "remote":
         pytest.skip("`del cx.autocommit` crashes the interpreter with some CPython 3.14 builds of sqlite3")

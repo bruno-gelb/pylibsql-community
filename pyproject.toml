@@ -66,6 +66,7 @@ extend-select = ["I", "UP", "B", "S"]
 testpaths = ["tests"]
 markers = [
     "remote: needs a libsql-server (PYLIBSQL_TEST_URL, default http://127.0.0.1:8080)",
+    "blocking_only(reason): a conformance test of what the async API doesn't have",
 ]
 
 [dependency-groups]

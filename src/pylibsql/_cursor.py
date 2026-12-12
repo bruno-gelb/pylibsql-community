@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import operator
 import sqlite3
-from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
@@ -14,7 +14,7 @@ from pylibsql._params import bind, one_statement, placeholders
 from pylibsql._row import Row
 
 if TYPE_CHECKING:
-    from pylibsql._connection import Connection
+    from pylibsql._connection import AsyncConnection, BaseConnection, Connection, ConnectionSteps
 
 type Description = tuple[tuple[str, None, None, None, None, None, None], ...]
 type Parameters = Sequence[object] | Mapping[str, object]
@@ -25,12 +25,13 @@ _DML_KEYWORDS = ("insert", "update", "delete", "replace")
 _ARRAYSIZE: Any = object()  # fetchmany() without a size
 
 
-class Cursor:
-    """Like `sqlite3.Cursor`. Results are fetched whole when the statement runs, then handed out from memory."""
+class BaseCursor:
+    """What `Cursor` and `AsyncCursor` share. Results are fetched whole when the statement runs, then handed out from
+    memory."""
 
     row_factory: Callable[[Any, tuple[Any, ...]], Any] | None
 
-    def __init__(self, connection: Connection) -> None:
+    def __init__(self, connection: BaseConnection) -> None:
         self._connection = connection
         self._arraysize = 1
         self.row_factory = connection.row_factory
@@ -51,10 +52,6 @@ class Cursor:
         self._arraysize = _uint32(value, "Python int too large to convert to C uint32_t")
 
     @property
-    def connection(self) -> Connection:
-        return self._connection
-
-    @property
     def description(self) -> Description | None:
         """One 7-tuple per column of the last statement (only the name is set), or None if it returned no columns."""
         return self._description
@@ -69,24 +66,24 @@ class Cursor:
         """The connection's last inserted rowid after the last statement (None before the first one)."""
         return self._lastrowid
 
-    def execute(self, sql: str, parameters: Parameters = (), /) -> Cursor:
+    def _execute(self, sql: str, parameters: Parameters) -> ConnectionSteps[None]:
         with self._in_use():
-            return self._execute(sql, parameters)
+            yield from self._execute_steps(sql, parameters)
 
-    def _execute(self, sql: str, parameters: Parameters) -> Cursor:
+    def _execute_steps(self, sql: str, parameters: Parameters) -> ConnectionSteps[None]:
         self._check_open()
         if not isinstance(sql, str):
             raise TypeError(f"execute() argument 1 must be str, not {type(sql).__name__}")
         sql = one_statement(_checked(sql))
         args, named_args = bind(sql, parameters)
         statement = hrana.stmt(sql, args, named_args or None)
-        result = self._connection._run_statement(sql, hrana.execute_request(statement))
+        result = yield from self._connection._run_statement(sql, hrana.execute_request(statement))
         self._reset()
 
         if isinstance(result, hrana.Error):
             if result.code == "SQL_NO_STATEMENT":  # empty, or only comments: a no-op, as in sqlite3
                 self._lastrowid = self._connection._last_insert_rowid
-                return self
+                return
             raise errors.from_hrana(result, sql=sql)
 
         decoded = hrana.StmtResult.decode(result["result"])
@@ -98,16 +95,12 @@ class Cursor:
         if decoded.last_insert_rowid is not None:
             self._connection._last_insert_rowid = decoded.last_insert_rowid
         self._lastrowid = self._connection._last_insert_rowid
-        return self
 
-    def executemany(self, sql: str, seq_of_parameters: Iterable[Parameters], /) -> Cursor:
-        """Run a DML statement once per parameter set, like sqlite3: in one round trip, as a Hrana batch whose
-        every step runs only if the one before succeeded, so it stops at the first failing row. `rowcount` is the
-        total; `lastrowid` is left as it was."""
+    def _executemany(self, sql: str, seq_of_parameters: Iterable[Parameters]) -> ConnectionSteps[None]:
         with self._in_use():
-            return self._executemany(sql, seq_of_parameters)
+            yield from self._executemany_steps(sql, seq_of_parameters)
 
-    def _executemany(self, sql: str, seq_of_parameters: Iterable[Parameters]) -> Cursor:
+    def _executemany_steps(self, sql: str, seq_of_parameters: Iterable[Parameters]) -> ConnectionSteps[None]:
         self._check_open()
         if not isinstance(sql, str):
             raise TypeError(f"executemany() argument 1 must be str, not {type(sql).__name__}")
@@ -115,7 +108,7 @@ class Cursor:
         sql = one_statement(_checked(sql))
         connection = self._connection
         if not is_dml(sql) and placeholders(sql) is not None:
-            self._refuse_read_only(sql)
+            yield from self._refuse_read_only(sql)
 
         steps: list[hrana.Json] = []
         failure: BaseException | None = None
@@ -131,8 +124,8 @@ class Cursor:
         requests = [hrana.batch_request(steps)] if steps else []
         begin = connection._begin_for(sql)
         if steps:
-            connection._refuse_writes(sql, begin)
-        results = connection._run_with(begin, requests)
+            yield from connection._refuse_writes(sql, begin)
+        results = yield from connection._run_with(begin, requests)
         total = 0
         if results:
             (result,) = results
@@ -150,12 +143,8 @@ class Cursor:
             raise failure
         if is_dml(sql):
             self._rowcount = total
-        return self
 
-    def executescript(self, sql_script: str, /) -> Cursor:
-        """Run SQL statements separated by `;`, like sqlite3: in legacy mode an open transaction is committed
-        first, then the script runs as written, in one round trip, stopping at the first error. Its rows are
-        discarded, and the cursor is left as it was: description, rowcount, lastrowid, even rows not fetched yet."""
+    def _executescript(self, sql_script: str) -> ConnectionSteps[None]:
         self._check_open()
         if not isinstance(sql_script, str):
             raise TypeError(f"executescript() argument must be str, not {type(sql_script).__name__}")
@@ -167,14 +156,13 @@ class Cursor:
                 "executescript() is not available on a read-only (mode=ro) remote libSQL connection: a script can't "
                 "be checked for writes before it runs; use execute()"
             )
-        script, last_rowid = self._connection._run_script(sql_script)
+        script, last_rowid = yield from self._connection._run_script(sql_script)
         if not isinstance(last_rowid, hrana.Error):
             ((rowid,),) = hrana.StmtResult.decode(last_rowid["result"]).rows
             if isinstance(rowid, int):
                 self._connection._last_insert_rowid = rowid
         if isinstance(script, hrana.Error):
             raise errors.from_hrana(script, sql=sql_script)
-        return self
 
     @contextmanager
     def _in_use(self) -> Generator[None]:
@@ -188,17 +176,17 @@ class Cursor:
         finally:
             self._busy = False
 
-    def _refuse_read_only(self, sql: str) -> None:
+    def _refuse_read_only(self, sql: str) -> ConnectionSteps[None]:
         """sqlite3 refuses a read-only statement in executemany() (SQLite's flag: a query, BEGIN, empty SQL; DDL and
         PRAGMA assignments pass). Statements that start with INSERT, UPDATE, DELETE or REPLACE never are, so only
         the others cost this round trip."""
-        (described,) = self._connection._run_with([], [hrana.describe_request(sql)])
+        (described,) = yield from self._connection._run_with([], [hrana.describe_request(sql)])
         if isinstance(described, hrana.Error):
             raise errors.from_hrana(described, sql=sql)
         if described["result"]["is_readonly"]:
             raise sqlite3.ProgrammingError("executemany() can only execute DML statements.")
 
-    def fetchone(self) -> Any:
+    def _fetchone(self) -> Any:
         self._check_open()
         if self._position >= len(self._rows):
             return None
@@ -206,8 +194,7 @@ class Cursor:
         self._position += 1
         return self._make_row(row)
 
-    def fetchmany(self, size: int = _ARRAYSIZE) -> list[Any]:
-        """`size` defaults to `arraysize`, as in sqlite3."""
+    def _fetchmany(self, size: int) -> list[Any]:
         count = self._arraysize if size is _ARRAYSIZE else _uint32(size, "Python int too large for C uint32_t")
         self._check_open()
         end = min(self._position + count, len(self._rows))
@@ -215,22 +202,20 @@ class Cursor:
         self._position = end
         return [self._make_row(row) for row in rows]
 
-    def fetchall(self) -> list[Any]:
+    def _fetchall(self) -> list[Any]:
         self._check_open()
         rows = self._rows[self._position :]
         self._position = len(self._rows)
         return [self._make_row(row) for row in rows]
 
-    def __iter__(self) -> Iterator[Any]:
-        return self
-
-    def __next__(self) -> Any:
+    def _next(self, end: type[Exception]) -> Any:
+        """The next row, or `end` raised after the last one."""
         self._check_open()
         if self._position >= len(self._rows):
-            raise StopIteration
-        return self.fetchone()
+            raise end
+        return self._fetchone()
 
-    def close(self) -> None:
+    def _close(self) -> None:
         self._connection._check_thread()
         self._closed = True
         self._rows = []
@@ -262,6 +247,106 @@ class Cursor:
         self._connection._check_open()
         if self._closed:
             raise sqlite3.ProgrammingError("Cannot operate on a closed cursor.")
+
+
+class Cursor(BaseCursor):
+    """Like `sqlite3.Cursor`. Results are fetched whole when the statement runs, then handed out from memory."""
+
+    _connection: Connection
+
+    def __init__(self, connection: Connection) -> None:
+        super().__init__(connection)
+
+    @property
+    def connection(self) -> Connection:
+        return self._connection
+
+    def execute(self, sql: str, parameters: Parameters = (), /) -> Cursor:
+        self._connection._perform(self._execute(sql, parameters))
+        return self
+
+    def executemany(self, sql: str, seq_of_parameters: Iterable[Parameters], /) -> Cursor:
+        """Run a DML statement once per parameter set, like sqlite3: in one round trip, as a Hrana batch whose
+        every step runs only if the one before succeeded, so it stops at the first failing row. `rowcount` is the
+        total; `lastrowid` is left as it was."""
+        self._connection._perform(self._executemany(sql, seq_of_parameters))
+        return self
+
+    def executescript(self, sql_script: str, /) -> Cursor:
+        """Run SQL statements separated by `;`, like sqlite3: in legacy mode an open transaction is committed
+        first, then the script runs as written, in one round trip, stopping at the first error. Its rows are
+        discarded, and the cursor is left as it was: description, rowcount, lastrowid, even rows not fetched yet."""
+        self._connection._perform(self._executescript(sql_script))
+        return self
+
+    def fetchone(self) -> Any:
+        return self._fetchone()
+
+    def fetchmany(self, size: int = _ARRAYSIZE) -> list[Any]:
+        """`size` defaults to `arraysize`, as in sqlite3."""
+        return self._fetchmany(size)
+
+    def fetchall(self) -> list[Any]:
+        return self._fetchall()
+
+    def __iter__(self) -> Iterator[Any]:
+        return self
+
+    def __next__(self) -> Any:
+        return self._next(StopIteration)
+
+    def close(self) -> None:
+        self._close()
+
+
+class AsyncCursor(BaseCursor):
+    """`Cursor` for asyncio: `await` it where it runs or fetches, `async for` over its rows.
+
+    The rows are in memory once the statement has run, so fetching them doesn't wait for anything yet; it is a
+    coroutine so that streaming them later changes no code.
+    """
+
+    _connection: AsyncConnection
+
+    def __init__(self, connection: AsyncConnection) -> None:
+        super().__init__(connection)
+
+    @property
+    def connection(self) -> AsyncConnection:
+        return self._connection
+
+    async def execute(self, sql: str, parameters: Parameters = (), /) -> AsyncCursor:
+        await self._connection._perform(self._execute(sql, parameters))
+        return self
+
+    async def executemany(self, sql: str, seq_of_parameters: Iterable[Parameters], /) -> AsyncCursor:
+        """See `Cursor.executemany`."""
+        await self._connection._perform(self._executemany(sql, seq_of_parameters))
+        return self
+
+    async def executescript(self, sql_script: str, /) -> AsyncCursor:
+        """See `Cursor.executescript`."""
+        await self._connection._perform(self._executescript(sql_script))
+        return self
+
+    async def fetchone(self) -> Any:
+        return self._fetchone()
+
+    async def fetchmany(self, size: int = _ARRAYSIZE) -> list[Any]:
+        """`size` defaults to `arraysize`, as in sqlite3."""
+        return self._fetchmany(size)
+
+    async def fetchall(self) -> list[Any]:
+        return self._fetchall()
+
+    def __aiter__(self) -> AsyncIterator[Any]:
+        return self
+
+    async def __anext__(self) -> Any:
+        return self._next(StopAsyncIteration)
+
+    async def close(self) -> None:
+        self._close()
 
 
 def _checked(sql: str) -> str:

@@ -105,9 +105,10 @@ base anything on that branch.
 ## Tests
 
 - `tests/unit/`: no server needed (the Hrana codec, URLs, parameters, the transport with a fake server).
-- `tests/conformance/`: every test runs three times, on stdlib `sqlite3` with a file (the reference), on pylibsql with
-  a file, and on pylibsql with `libsql-server`, and the three must agree. A new `sqlite3` behavior pylibsql takes on
-  gets a test here, through the `connect` and `db` fixtures in [tests/conftest.py](tests/conftest.py).
+- `tests/conformance/`: every test runs four times, on stdlib `sqlite3` with a file (the reference), on pylibsql with
+  a file, on pylibsql with `libsql-server`, and there again through `aconnect()`, and the four must agree. A new
+  `sqlite3` behavior pylibsql takes on gets a test here, through the `connect` and `db` fixtures in
+  [tests/conftest.py](tests/conftest.py).
 - `tests/remote/`: what only a server has: streams, limits, threads, timeouts, where it differs from `sqlite3`.
 - `tests/sqlalchemy/`: the dialect and Alembic, against the server.
 

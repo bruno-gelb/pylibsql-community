@@ -1,9 +1,12 @@
 """The stream against a real libsql-server: transactions across calls, session replay, real expiry."""
 
+import sqlite3
 import time
 
+import httpx
 import pytest
 
+import pylibsql
 from pylibsql import _errors as errors
 from pylibsql import _hrana as hrana
 from pylibsql._stream import Stream
@@ -83,3 +86,51 @@ def test_real_expiry(server_url: str) -> None:
         in_transaction.run([execute("COMMIT")])
     assert not in_transaction.in_transaction
     assert rows(in_transaction.run([execute("SELECT count(*) FROM t")])[0]) == [(0,)]
+
+
+# --- autocommit=False: a transaction is always open, also after the server lost one ----------------------------------
+
+
+def test_a_timed_out_transaction_is_followed_by_a_new_one(server_url: str) -> None:
+    """The server gives the write lock to the next writer after 5 s. Statements after that must not commit by
+    themselves: with autocommit=False a transaction is always open."""
+    slow = pylibsql.connect(server_url, autocommit=False)
+    other = pylibsql.connect(server_url, autocommit=True)
+    other.execute("CREATE TABLE t (x)")
+    slow.execute("INSERT INTO t VALUES (1)")
+    other.execute("INSERT INTO t VALUES (2)")  # waits for the lock, then takes it
+    with pytest.raises(sqlite3.OperationalError):
+        slow.execute("INSERT INTO t VALUES (3)")
+    assert slow.in_transaction
+    slow.execute("INSERT INTO t VALUES (4)")
+    slow.rollback()
+    assert other.execute("SELECT x FROM t").fetchall() == [(2,)]
+    slow.close()
+    other.close()
+
+
+def test_a_transaction_lost_with_the_connection_is_followed_by_a_new_one(server_url: str) -> None:
+    class Breaking(httpx.HTTPTransport):
+        broken = False
+
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            if self.broken:
+                raise httpx.ReadError("cut")
+            return super().handle_request(request)
+
+    network = Breaking()
+    other = pylibsql.connect(server_url, autocommit=True)
+    other.execute("CREATE TABLE t (x)")
+    with httpx.Client(transport=network) as client:
+        db = pylibsql.connect(server_url, autocommit=False, http_client=client)
+        db.execute("SELECT * FROM t")
+        network.broken = True
+        with pytest.raises(pylibsql.ConnectionLostError):
+            db.execute("SELECT * FROM t")
+        network.broken = False
+        assert db.in_transaction
+        db.execute("INSERT INTO t VALUES (1)")
+        db.rollback()
+        assert other.execute("SELECT * FROM t").fetchall() == []
+        db.close()
+    other.close()

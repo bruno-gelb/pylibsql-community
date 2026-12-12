@@ -5,6 +5,19 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `aconnect()`: the same connection for asyncio, on `httpx.AsyncClient`, without threads. `AsyncConnection` and
+  `AsyncCursor` behave like `Connection` and `Cursor`, with the calls awaited; `set_autocommit()`,
+  `set_isolation_level()` and `total_changes()` are methods there. For server URLs only.
+
+### Fixed
+
+- With `autocommit=False`, a new transaction opens after the server lost the open one (the connection broke, the
+  stream expired, or the transaction held the write lock too long). Until now the statements that followed ran outside
+  any transaction: each was committed on its own, and `rollback()` failed.
+- Ctrl+C during a request no longer makes the next call on the connection fail.
+
 ## [0.3.0] - 2026-12-12
 
 Python 3.12 and 3.13, not only 3.14 and newer.

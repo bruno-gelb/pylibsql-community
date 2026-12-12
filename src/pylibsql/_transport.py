@@ -9,13 +9,14 @@ reached the server it is never resent, because the statement may have run: that 
 caller decides.
 """
 
+import asyncio
 import atexit
 import json
 import os
 import sqlite3
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import AsyncGenerator, Sequence
 from typing import Protocol
 from urllib.parse import urlsplit
 
@@ -32,6 +33,11 @@ _CONNECT_ATTEMPTS = 2
 _CONNECT_RETRY_DELAY = 0.25
 _ERROR_BODY_LIMIT = 500
 
+_NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+"""The errors of a request that never left: no connection could be made, or none was free."""
+
+_LIMITS = httpx.Limits(max_connections=100, max_keepalive_connections=20, keepalive_expiry=5.0)
+
 
 class Transport(Protocol):
     """How a stream reaches the server. HTTP only for now; a WebSocket transport would be a second implementation."""
@@ -43,7 +49,23 @@ class Transport(Protocol):
     def close(self) -> None: ...
 
 
-class HttpTransport:
+class AsyncTransport(Protocol):
+    """`Transport` for the async API."""
+
+    async def pipeline(self, url: str, baton: str | None, requests: Sequence[hrana.Json]) -> hrana.PipelineResponse: ...
+
+
+class _BaseHttpTransport:
+    """The request and the timeouts, the same for both kinds of httpx client."""
+
+    def __init__(self, *, auth_token: str | None = None, timeout: float | httpx.Timeout | None = None) -> None:
+        self._timeout = DEFAULT_TIMEOUT if timeout is None else httpx.Timeout(timeout)
+        self._headers = {"Content-Type": "application/json", "User-Agent": _user_agent()}
+        if auth_token:
+            self._headers["Authorization"] = f"Bearer {auth_token}"
+
+
+class HttpTransport(_BaseHttpTransport):
     """Hrana over HTTP: `POST {url}/v3/pipeline`.
 
     Connections are pooled and kept alive in one httpx client shared by the whole process (thread-safe), unless a
@@ -57,16 +79,11 @@ class HttpTransport:
         timeout: float | httpx.Timeout | None = None,
         client: httpx.Client | None = None,
     ) -> None:
+        super().__init__(auth_token=auth_token, timeout=timeout)
         self._client = client
-        self._timeout = DEFAULT_TIMEOUT if timeout is None else httpx.Timeout(timeout)
-        self._headers = {"Content-Type": "application/json", "User-Agent": _user_agent()}
-        if auth_token:
-            self._headers["Authorization"] = f"Bearer {auth_token}"
 
     def pipeline(self, url: str, baton: str | None, requests: Sequence[hrana.Json]) -> hrana.PipelineResponse:
-        # allow_nan=False: NaN and infinity are not JSON, and the server rejects them; the codec never produces them
-        body = json.dumps(hrana.pipeline_body(baton, requests), allow_nan=False, separators=(",", ":"))
-        response = self._post(f"{url}/v3/pipeline", body.encode())
+        response = self._post(f"{url}/v3/pipeline", _body(baton, requests))
         return _decode(response, url)
 
     def close(self) -> None:
@@ -77,22 +94,50 @@ class HttpTransport:
         for attempt in range(1, _CONNECT_ATTEMPTS + 1):
             try:
                 return client.post(url, content=body, headers=self._headers, timeout=self._timeout)
-            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as error:
-                # nothing was sent: safe to try again
+            except _NOT_SENT as error:  # safe to try again
                 if attempt == _CONNECT_ATTEMPTS:
-                    raise _lost(f"could not connect to {_origin(url)}: {_describe(error)}") from error
+                    raise _lost(error, url) from error
                 time.sleep(_CONNECT_RETRY_DELAY)
-            except httpx.TimeoutException as error:
-                raise _lost(
-                    f"no answer from {_origin(url)} in time ({_describe(error)}); "
-                    "the statement may or may not have run on the server",
-                ) from error
             except httpx.TransportError as error:
-                raise _lost(
-                    f"the connection to {_origin(url)} broke ({_describe(error)}); "
-                    "the statement may or may not have run on the server",
-                ) from error
+                raise _lost(error, url) from error
         raise AssertionError("unreachable")
+
+
+class AsyncHttpTransport(_BaseHttpTransport):
+    """`HttpTransport` on an `httpx.AsyncClient`: one shared by everything on the same event loop, or one passed in,
+    which the caller owns."""
+
+    def __init__(
+        self,
+        *,
+        auth_token: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        super().__init__(auth_token=auth_token, timeout=timeout)
+        self._client = client
+
+    async def pipeline(self, url: str, baton: str | None, requests: Sequence[hrana.Json]) -> hrana.PipelineResponse:
+        response = await self._post(f"{url}/v3/pipeline", _body(baton, requests))
+        return _decode(response, url)
+
+    async def _post(self, url: str, body: bytes) -> httpx.Response:
+        client = self._client or await shared_async_client()
+        for attempt in range(1, _CONNECT_ATTEMPTS + 1):
+            try:
+                return await client.post(url, content=body, headers=self._headers, timeout=self._timeout)
+            except _NOT_SENT as error:  # safe to try again
+                if attempt == _CONNECT_ATTEMPTS:
+                    raise _lost(error, url) from error
+                await asyncio.sleep(_CONNECT_RETRY_DELAY)
+            except httpx.TransportError as error:
+                raise _lost(error, url) from error
+        raise AssertionError("unreachable")
+
+
+def _body(baton: str | None, requests: Sequence[hrana.Json]) -> bytes:
+    # allow_nan=False: NaN and infinity are not JSON, and the server rejects them; the codec never produces them
+    return json.dumps(hrana.pipeline_body(baton, requests), allow_nan=False, separators=(",", ":")).encode()
 
 
 def _decode(response: httpx.Response, url: str) -> hrana.PipelineResponse:
@@ -132,8 +177,14 @@ def _hrana_error(response: httpx.Response) -> hrana.Error | None:
     return hrana.Error.decode(body)
 
 
-def _lost(message: str) -> errors.ConnectionLostError:
-    return errors.ConnectionLostError(message)
+def _lost(error: httpx.TransportError, url: str) -> errors.ConnectionLostError:
+    if isinstance(error, _NOT_SENT):
+        return errors.ConnectionLostError(f"could not connect to {_origin(url)}: {_describe(error)}")
+    if isinstance(error, httpx.TimeoutException):
+        what = f"no answer from {_origin(url)} in time ({_describe(error)})"
+    else:
+        what = f"the connection to {_origin(url)} broke ({_describe(error)})"
+    return errors.ConnectionLostError(f"{what}; the statement may or may not have run on the server")
 
 
 def _describe(error: Exception) -> str:
@@ -170,9 +221,37 @@ def shared_client() -> httpx.Client:
         with _shared_lock:
             client = _shared
             if client is None:
-                limits = httpx.Limits(max_connections=100, max_keepalive_connections=20, keepalive_expiry=5.0)
-                client = _shared = httpx.Client(limits=limits, timeout=DEFAULT_TIMEOUT)
+                client = _shared = httpx.Client(limits=_LIMITS, timeout=DEFAULT_TIMEOUT)
     return client
+
+
+# The async clients, one per event loop: the sockets of an httpx.AsyncClient belong to the loop that opened them. Each
+# is held by an async generator, which asyncio.run() (like every asyncio.Runner) closes before it closes the loop, so
+# the client is closed while it still can be.
+_async_shared: dict[asyncio.AbstractEventLoop, tuple[httpx.AsyncClient, AsyncGenerator[httpx.AsyncClient]]] = {}
+
+
+async def shared_async_client() -> httpx.AsyncClient:
+    loop = asyncio.get_running_loop()
+    held = _async_shared.get(loop)
+    if held is None:
+        with _shared_lock:
+            for other in list(_async_shared):
+                if other.is_closed():  # without closing its async generators
+                    del _async_shared[other]
+        holder = _hold_async_client(loop)
+        # doesn't suspend, so no other task of this loop makes a second client meanwhile
+        held = _async_shared[loop] = (await anext(holder), holder)
+    return held[0]
+
+
+async def _hold_async_client(loop: asyncio.AbstractEventLoop) -> AsyncGenerator[httpx.AsyncClient]:
+    client = httpx.AsyncClient(limits=_LIMITS, timeout=DEFAULT_TIMEOUT)
+    try:
+        yield client
+    finally:
+        _async_shared.pop(loop, None)
+        await client.aclose()
 
 
 def _forget_shared_client() -> None:

@@ -191,6 +191,7 @@ def test_connection_init_bad_isolation_level(connect: Connect) -> None:
             cx.isolation_level = level  # ty: ignore[invalid-assignment]
 
 
+@pytest.mark.blocking_only("isolation_level is read-only there")
 def test_connection_delete_isolation_level(cx: AnyConnection) -> None:
     with pytest.raises(AttributeError, match="cannot delete attribute"):
         del cx.isolation_level

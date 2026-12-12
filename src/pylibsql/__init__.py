@@ -4,6 +4,8 @@
 server; anything else (a path, `:memory:`, a `file:` URI) opens a plain stdlib `sqlite3` connection, so the same code
 runs on a local file and on a server.
 
+`aconnect()` opens the same connection to a server for asyncio.
+
 The exceptions are stdlib sqlite3's own classes: `pylibsql.IntegrityError is sqlite3.IntegrityError`.
 """
 
@@ -37,12 +39,12 @@ from typing import Literal
 
 import httpx
 
-from pylibsql._connection import Connection
-from pylibsql._cursor import Cursor
+from pylibsql._connection import AsyncConnection, Connection
+from pylibsql._cursor import AsyncCursor, Cursor
 from pylibsql._errors import ConnectionLostError, StreamExpiredError, TransactionTimeoutError
 from pylibsql._row import Row
-from pylibsql._stream import Stream
-from pylibsql._transport import HttpTransport
+from pylibsql._stream import AsyncStream, Stream
+from pylibsql._transport import AsyncHttpTransport, HttpTransport
 from pylibsql._url import is_remote, parse_remote
 
 __version__ = version("pylibsql-community")
@@ -113,11 +115,43 @@ def connect(
     )
 
 
+async def aconnect(
+    database: str,
+    *,
+    isolation_level: Literal["", "DEFERRED", "IMMEDIATE", "EXCLUSIVE"] | None = "",
+    autocommit: bool | int = LEGACY_TRANSACTION_CONTROL,
+    auth_token: str | None = None,
+    http_timeout: float | httpx.Timeout | None = None,
+    http_client: httpx.AsyncClient | None = None,
+) -> AsyncConnection:
+    """`connect()` for asyncio: a connection to a libSQL server whose calls are awaited, with no threads involved.
+
+    The arguments mean what they mean in `connect()`; `http_client` is an `httpx.AsyncClient`, to use instead of the
+    one that everything on the event loop shares. Only for a server URL: stdlib `sqlite3`, which opens local databases
+    in `connect()`, would block the event loop.
+    """
+    if not is_remote(database):
+        raise NotSupportedError(
+            "aconnect() takes only a libSQL server URL: a local database is opened by stdlib sqlite3, which would "
+            "block the event loop; use connect() in a thread, or aiosqlite"
+        )
+    remote = parse_remote(database, auth_token)
+    transport = AsyncHttpTransport(auth_token=remote.auth_token, timeout=http_timeout, client=http_client)
+    return AsyncConnection(
+        AsyncStream(transport, remote.url),
+        autocommit=autocommit,
+        isolation_level=isolation_level,
+        read_only=remote.read_only,
+    )
+
+
 Timestamp = datetime.datetime  # sqlite3's own, which its type stubs leave out
 
 __all__ = [
     "LEGACY_TRANSACTION_CONTROL",
     "AnyConnection",
+    "AsyncConnection",
+    "AsyncCursor",
     "Binary",
     "Connection",
     "ConnectionLostError",
@@ -142,6 +176,7 @@ __all__ = [
     "TransactionTimeoutError",
     "Warning",
     "__version__",
+    "aconnect",
     "apilevel",
     "complete_statement",
     "connect",

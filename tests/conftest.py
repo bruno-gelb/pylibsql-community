@@ -15,12 +15,14 @@ import sqlite3
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import cast
 
 import httpx
 import pytest
 
 import pylibsql
 from pylibsql import AnyConnection
+from tests.blocking import BlockingConnection
 
 SERVER_URL = os.environ.get("PYLIBSQL_TEST_URL", "http://127.0.0.1:8080").rstrip("/")
 AUTH_SERVER_URL = os.environ.get("PYLIBSQL_TEST_AUTH_URL", "http://127.0.0.1:8081").rstrip("/")
@@ -134,18 +136,29 @@ def auth_server_url(auth_server_client: httpx.Client) -> str:
 
 # --- the backends every conformance test runs on ---------------------------------------------------------------------
 
-BACKENDS = ["sqlite3", "local", "remote"]
-"""stdlib sqlite3 on a file (the reference), pylibsql on a file (which must hand back stdlib sqlite3), and pylibsql
-on libsql-server (which must behave like the reference)."""
+BACKENDS = ["sqlite3", "local", "remote", "async"]
+"""stdlib sqlite3 on a file (the reference), pylibsql on a file (which must hand back stdlib sqlite3), pylibsql on
+libsql-server (which must behave like the reference), and the same through `aconnect()`."""
 
 
 @pytest.fixture(params=BACKENDS)
-def backend(request: pytest.FixtureRequest) -> str:
+def api(request: pytest.FixtureRequest) -> str:
+    blocking_only = request.node.get_closest_marker("blocking_only")
+    if blocking_only is not None and request.param == "async":
+        pytest.skip(*blocking_only.args)
     return request.param
 
 
 @pytest.fixture
-def connect(backend: str, request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Callable[..., AnyConnection]]:
+def backend(api: str) -> str:
+    """What a test may expect a difference by: the async API differs where the server does, nowhere else."""
+    return "remote" if api == "async" else api
+
+
+@pytest.fixture
+def connect(
+    api: str, backend: str, request: pytest.FixtureRequest, tmp_path: Path
+) -> Iterator[Callable[..., AnyConnection]]:
     """Opens connections to one fresh, empty database of the backend under test; closes them after the test."""
     opened: list[AnyConnection] = []
     database: str | Path
@@ -162,6 +175,11 @@ def connect(backend: str, request: pytest.FixtureRequest, tmp_path: Path) -> Ite
         elif read_only:
             target = f"file:{database}?mode=ro"
             kwargs["uri"] = True
+        if api == "async":
+            kwargs.pop("timeout", None)  # a server ignores it, so aconnect() doesn't have it
+            blocking = BlockingConnection(str(target), **kwargs)
+            request.addfinalizer(blocking.shut_down)
+            return cast(AnyConnection, blocking)
         if backend == "sqlite3":
             connection: AnyConnection = sqlite3.connect(target, **kwargs)  # ty: ignore[no-matching-overload]
         else:

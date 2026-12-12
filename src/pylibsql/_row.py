@@ -7,7 +7,7 @@ from collections.abc import Iterator, Sequence
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from pylibsql._cursor import Cursor
+    from pylibsql._cursor import BaseCursor
 
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
@@ -24,10 +24,10 @@ class Row:
 
     __slots__ = ("_data", "_description")
 
-    def __init__(self, cursor: Cursor | sqlite3.Cursor, data: tuple[Any, ...], /) -> None:
-        from pylibsql._cursor import Cursor
+    def __init__(self, cursor: BaseCursor | sqlite3.Cursor, data: tuple[Any, ...], /) -> None:
+        from pylibsql._cursor import BaseCursor
 
-        if not isinstance(cursor, Cursor | sqlite3.Cursor):
+        if not isinstance(cursor, BaseCursor | sqlite3.Cursor):
             raise TypeError(f"Row() argument 1 must be pylibsql.Cursor or sqlite3.Cursor, not {type(cursor).__name__}")
         if not isinstance(data, tuple):
             raise TypeError(f"Row() argument 2 must be tuple, not {type(data).__name__}")
