@@ -12,3 +12,12 @@ services:
     image: ghcr.io/tursodatabase/libsql-server:latest@sha256:6dd3eb276d9d3604e4a48ac4a999a2e267814732d57d7e94c04ba71482333a67
     ports:
       - "127.0.0.1:8080:8080"
+
+  # the same server with auth, for the tests with a read-only token (PYLIBSQL_TEST_AUTH_URL, http://127.0.0.1:8081 by
+  # default). The key is the public half of a pair made for the tests; tests/conftest.py has the tokens it signed
+  libsql-auth:
+    image: ghcr.io/tursodatabase/libsql-server:latest@sha256:6dd3eb276d9d3604e4a48ac4a999a2e267814732d57d7e94c04ba71482333a67
+    environment:
+      SQLD_AUTH_JWT_KEY: VMTdnc7fDlgxAwji-xMIGF6AEwP539UpTmpg77Ge-bU  # a public key, not a secret: gitleaks:allow
+    ports:
+      - "127.0.0.1:8081:8080"

@@ -5,6 +5,9 @@ can't be reached, remote tests are skipped, unless PYLIBSQL_REQUIRE_SERVER is se
 
 Every remote test gets an empty database: the fixture drops every table, view and trigger and resets
 `user_version` before the test.
+
+The few tests about tokens run against a second server, with auth, at PYLIBSQL_TEST_AUTH_URL (default
+http://127.0.0.1:8081, `docker compose up -d` starts it too), skipped or failed in the same way.
 """
 
 import os
@@ -20,8 +23,21 @@ import pylibsql
 from pylibsql import AnyConnection
 
 SERVER_URL = os.environ.get("PYLIBSQL_TEST_URL", "http://127.0.0.1:8080").rstrip("/")
+AUTH_SERVER_URL = os.environ.get("PYLIBSQL_TEST_AUTH_URL", "http://127.0.0.1:8081").rstrip("/")
 REQUIRE_SERVER = bool(os.environ.get("PYLIBSQL_REQUIRE_SERVER"))
 WAIT_SECONDS = 30.0
+
+# Not secrets: they open only a throwaway test server started with the public key in compose.yaml. JWTs signed with
+# EdDSA, claims {"a": "rw"} and {"a": "ro"}, no expiry; the private key was thrown away. For others, make a new Ed25519
+# pair and replace the key in compose.yaml and ci.yml too.
+READ_WRITE_TOKEN = (
+    "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.eyJhIjoicncifQ."
+    "8c_kpiOVjCXRwlmZjcJUkHXbHRShsdlOqBEiKZXPDGuCIq4SDmB4Gl4HxeJc2ezzFHrRoL2FIRMcRR7cJeNgBw"
+)
+READ_ONLY_TOKEN = (
+    "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.eyJhIjoicm8ifQ."
+    "hmYjo2sQ0yj1snud1RhbZfWQEEF8tl90VPnMT8vCaOUSl8m6m4bdRDpL13u-GbkEOshcn2tZ7I7_gNIUJvz4AQ"
+)
 
 
 def pipeline(client: httpx.Client, *requests: dict) -> list[dict]:
@@ -55,15 +71,27 @@ def _wait_for_server(client: httpx.Client) -> str | None:
         time.sleep(0.5)
 
 
+def _require_server(client: httpx.Client) -> None:
+    reason = _wait_for_server(client)
+    if reason is not None:
+        message = f"no libsql-server at {client.base_url} ({reason}); start one with `docker compose up -d`"
+        if REQUIRE_SERVER:
+            pytest.fail(message)
+        pytest.skip(message)
+
+
 @pytest.fixture(scope="session")
 def server_client() -> Iterator[httpx.Client]:
     with httpx.Client(base_url=SERVER_URL, timeout=10.0) as client:
-        reason = _wait_for_server(client)
-        if reason is not None:
-            message = f"no libsql-server at {SERVER_URL} ({reason}); start one with `docker compose up -d`"
-            if REQUIRE_SERVER:
-                pytest.fail(message)
-            pytest.skip(message)
+        _require_server(client)
+        yield client
+
+
+@pytest.fixture(scope="session")
+def auth_server_client() -> Iterator[httpx.Client]:
+    headers = {"Authorization": f"Bearer {READ_WRITE_TOKEN}"}
+    with httpx.Client(base_url=AUTH_SERVER_URL, headers=headers, timeout=10.0) as client:
+        _require_server(client)
         yield client
 
 
@@ -95,6 +123,13 @@ def server_url(server_client: httpx.Client) -> str:
     """The URL of an empty libsql-server database."""
     empty_database(server_client)
     return SERVER_URL
+
+
+@pytest.fixture
+def auth_server_url(auth_server_client: httpx.Client) -> str:
+    """The URL of an empty database on the server with auth: connect with READ_WRITE_TOKEN or READ_ONLY_TOKEN."""
+    empty_database(auth_server_client)
+    return AUTH_SERVER_URL
 
 
 # --- the backends every conformance test runs on ---------------------------------------------------------------------

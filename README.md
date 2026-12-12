@@ -143,6 +143,10 @@ engine = create_engine("sqlite+libsql:///app.db")  # a local file, through stdli
 - `secure=true` connects over HTTPS; without it, over plain HTTP. `authToken` is the token, `mode=ro` opens it
   read-only, and `sqlite3`'s arguments (`check_same_thread`, `isolation_level`, ...) go to `connect()` as with
   `sqlite://`. The token can also go in `connect_args={"auth_token": ...}`.
+- A read-only token needs `mode=ro`: without it, connecting fails with the server's `OperationalError`, since the
+  dialect turns foreign keys off on a connection that may write, and the server refuses that to the token. With
+  `mode=ro` it leaves them as the server has them (on), which changes nothing for reads. `libsql-server` refuses such
+  a token some other PRAGMAs too, even to read them (`foreign_key_list`, so reflecting foreign keys fails there).
 - The dialect is SQLAlchemy's own `pysqlite` one, with these differences on a server: connections are pooled in a
   `QueuePool` and may move between threads; foreign keys are off, as in SQLite (the server turns them on), so
   Alembic's batch mode can recreate a table others refer to, and a `connect` listener turns them on as with SQLite; the SQLite version (`server_version_info`, `RETURNING`) is the server's;
@@ -241,14 +245,15 @@ schema PRAGMAs (`table_info`, `table_xinfo`, `index_list`, `foreign_key_list`, `
 
 ```sh
 uv sync
-docker compose up -d   # a libsql-server on 127.0.0.1:8080 for the tests
+docker compose up -d   # for the tests: a libsql-server on 127.0.0.1:8080, and one with auth on 8081
 uv run pytest
 (cd compliance && uv run pytest)   # SQLAlchemy's dialect compliance suite, a pytest run of its own
 pre-commit install     # gitleaks, ruff and ty on every commit
 ```
 
-The tests that need the server skip when none is running. Point them at another one with `PYLIBSQL_TEST_URL`.
-CI runs everything on Python 3.14 and 3.15 against the same server image.
+The tests that need a server skip when none is running. Point them at another one with `PYLIBSQL_TEST_URL`
+(`PYLIBSQL_TEST_AUTH_URL` for the one with auth). CI runs everything on Python 3.14 and 3.15 against the same server
+image.
 
 How to contribute (issues, branches, commits, checks, releases) is in [CONTRIBUTING.md](CONTRIBUTING.md); changes
 are listed in [CHANGELOG.md](CHANGELOG.md).

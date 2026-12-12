@@ -15,6 +15,7 @@ from sqlalchemy import (
     event,
     exc,
     func,
+    inspect,
     literal,
     pool,
     select,
@@ -26,6 +27,7 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, rela
 
 import pylibsql
 from pylibsql.sqlalchemy import SQLiteDialect_libsql
+from tests.conftest import READ_ONLY_TOKEN, READ_WRITE_TOKEN
 
 
 def connect_args(url: str) -> tuple[list[str], dict]:
@@ -228,6 +230,42 @@ def test_pooled_connections_move_between_threads(engine: Engine) -> None:
             done.result()
     with Session(engine) as session:
         assert session.scalar(select(func.count()).select_from(Author)) == 4
+
+
+# --- with a read-only token, on a server with auth ---------------------------------------------------------------------
+
+
+def auth_engine(server_url: str, token: str, query: str = "") -> Engine:
+    url = f"sqlite+libsql://{server_url.removeprefix('http://')}/{query}"
+    return create_engine(url, connect_args={"auth_token": token})
+
+
+@pytest.mark.remote
+def test_a_read_only_token_reads_with_mode_ro(auth_server_url: str) -> None:
+    writer = auth_engine(auth_server_url, READ_WRITE_TOKEN)
+    Base.metadata.create_all(writer)
+    with Session(writer) as session:
+        session.add(Author(name="ada", books=[Book(title="notes")]))
+        session.commit()
+    writer.dispose()
+
+    reader = auth_engine(auth_server_url, READ_ONLY_TOKEN, "?mode=ro")
+    with Session(reader) as session:
+        assert session.scalars(select(Author)).one().books[0].title == "notes"
+    with reader.connect() as connection:
+        assert connection.get_isolation_level() == "SERIALIZABLE"
+        assert inspect(connection).get_table_names() == ["authors", "books"]
+        with pytest.raises(exc.OperationalError, match="attempt to write a readonly database"):
+            connection.execute(authors.insert().values(name="grace"))
+    reader.dispose()
+
+
+@pytest.mark.remote
+def test_a_read_only_token_without_mode_ro_is_refused_on_connect(auth_server_url: str) -> None:
+    engine = auth_engine(auth_server_url, READ_ONLY_TOKEN)
+    with pytest.raises(exc.OperationalError, match="Write permission"):
+        engine.connect()
+    engine.dispose()
 
 
 def test_a_local_file_works_as_with_pysqlite(tmp_path: Path) -> None:
