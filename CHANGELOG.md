@@ -5,6 +5,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-13
+
+Async: `aconnect()`, and an async SQLAlchemy dialect on it.
+
 ### Added
 
 - `aconnect()`: the same connection for asyncio, on `httpx.AsyncClient`, without threads. `AsyncConnection` and
@@ -88,7 +92,8 @@ The first usable release.
 
 - The package name on PyPI. No code yet.
 
-[Unreleased]: https://github.com/bruno-gelb/pylibsql-community/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/bruno-gelb/pylibsql-community/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/bruno-gelb/pylibsql-community/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/bruno-gelb/pylibsql-community/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/bruno-gelb/pylibsql-community/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/bruno-gelb/pylibsql-community/compare/v0.1.0...v0.2.0
