@@ -6,8 +6,11 @@ limits, serialize), what only makes sense for files (opening paths and URIs, mul
 and re-initialised connections, and what the other conformance files already cover (threads, rows, parameters).
 """
 
+from __future__ import annotations
+
 import datetime
 import sqlite3
+import sys
 from collections.abc import Callable, Iterator
 
 import pytest
@@ -310,6 +313,7 @@ def test_execute_param_sequence_bad_len(cu: sqlite3.Cursor) -> None:
         ("select :a, :b, ?", (1, 2, 3)),
     ],
 )
+@pytest.mark.skipif(sys.version_info < (3, 14), reason="deprecated before 3.14: see test_parameters.py")
 def test_execute_named_param_and_sequence(cu: sqlite3.Cursor, query: str, params: tuple) -> None:
     with pytest.raises(sqlite3.ProgrammingError, match="Binding.*is a named parameter"):
         cu.execute(query, params)
@@ -445,20 +449,28 @@ def test_array_size(cu: sqlite3.Cursor) -> None:
     assert len(cu.fetchmany()) == 2
 
 
-def test_invalid_array_size(cu: sqlite3.Cursor) -> None:
+@pytest.fixture
+def checks_sizes(backend: str) -> bool:
+    """Whether a negative size or a too large `arraysize` is an error and `fetchmany(0)` returns nothing: since Python
+    3.13 in sqlite3 (3.12 lets them through, and `fetchmany(0)` returns every row); always on a server."""
+    return sys.version_info >= (3, 13) or backend == "remote"
+
+
+def test_invalid_array_size(cu: sqlite3.Cursor, checks_sizes: bool) -> None:
     uint32_max = (1 << 32) - 1
     cu.arraysize = 2
     with pytest.raises(TypeError):
         cu.arraysize = 1.0  # ty: ignore[invalid-assignment]
-    with pytest.raises(ValueError):
-        cu.arraysize = -3
-    with pytest.raises(OverflowError):
-        cu.arraysize = uint32_max + 1
+    if checks_sizes:
+        with pytest.raises(ValueError):
+            cu.arraysize = -3
+        with pytest.raises(OverflowError):
+            cu.arraysize = uint32_max + 1
     # left out: 2**1000, -2**1000 and `del cu.arraysize`, which raise SystemError in CPython 3.14's sqlite3, and
     # that a failed assignment keeps the value (3.14's sqlite3 sets 0)
 
 
-def test_fetchmany(cu: sqlite3.Cursor) -> None:
+def test_fetchmany(cu: sqlite3.Cursor, checks_sizes: bool) -> None:
     assert cu.fetchmany() == []
     assert cu.fetchmany(1000) == []
     cu.execute("select name from test")
@@ -467,18 +479,20 @@ def test_fetchmany(cu: sqlite3.Cursor) -> None:
     assert len(cu.fetchmany(100)) == 1
     assert cu.fetchmany(100) == []
     cu.execute("select name from test")
-    assert cu.fetchmany(0) == []
+    if checks_sizes:
+        assert cu.fetchmany(0) == []
     assert len(cu.fetchmany(100)) == 1
     assert cu.fetchmany(100) == []
     cu.execute("select name from test")
     assert len(cu.fetchmany(size=100)) == 1
 
 
-def test_invalid_fetchmany(cu: sqlite3.Cursor) -> None:
+def test_invalid_fetchmany(cu: sqlite3.Cursor, checks_sizes: bool) -> None:
     with pytest.raises(TypeError):
         cu.fetchmany(1.0)  # ty: ignore[invalid-argument-type]
-    with pytest.raises(ValueError):
-        cu.fetchmany(-3)
+    if checks_sizes:
+        with pytest.raises(ValueError):
+            cu.fetchmany(-3)
     with pytest.raises(OverflowError):
         cu.fetchmany(1 << 32)
     with pytest.raises(TypeError):

@@ -1,5 +1,7 @@
 """`Row`: sqlite3.Row in Python, for remote cursors (sqlite3's own class takes only sqlite3 cursors)."""
 
+from __future__ import annotations
+
 import sqlite3
 from collections.abc import Iterator, Sequence
 from typing import TYPE_CHECKING, Any

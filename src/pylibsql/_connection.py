@@ -1,5 +1,7 @@
 """The DB-API connection to a libSQL server: like `sqlite3.Connection`, over one Hrana stream."""
 
+from __future__ import annotations
+
 import operator
 import sqlite3
 import threading

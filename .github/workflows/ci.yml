@@ -27,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.14", "3.15"]
+        python: ["3.12", "3.13", "3.14", "3.15"]
     env:
       UV_PYTHON: ${{ matrix.python }}
       PYLIBSQL_TEST_URL: http://127.0.0.1:8080

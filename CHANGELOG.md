@@ -5,6 +5,11 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Python 3.12 and 3.13 are supported. A sequence for named placeholders works there with a `DeprecationWarning`, as
+  in their `sqlite3`; since 3.14 it is a `ProgrammingError`.
+
 ## [0.2.1] - 2026-12-12
 
 SQLAlchemy connects with a read-only token.

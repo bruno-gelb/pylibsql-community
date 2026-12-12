@@ -5,6 +5,7 @@ import array
 import collections
 import decimal
 import sqlite3
+import sys
 from collections.abc import Iterator
 
 import pytest
@@ -114,9 +115,34 @@ def test_missing_named_parameter(db: AnyConnection) -> None:
         ("SELECT ?2, :a", r"^Binding 3 \(':a'\) is a named parameter, but you supplied a sequence"),
     ],
 )
+@pytest.mark.skipif(sys.version_info < (3, 14), reason="a deprecation warning before 3.14: the tests below")
 def test_named_placeholders_with_a_sequence(db: AnyConnection, sql: str, message: str) -> None:
     with pytest.raises(sqlite3.ProgrammingError, match=message):
         db.execute(sql, tuple(range(sql.count("?") + sql.count(":") + (1 if "?2" in sql else 0))))
+
+
+@pytest.mark.skipif(sys.version_info >= (3, 14), reason="an error since 3.14: the test above")
+def test_named_placeholders_with_a_sequence_before_3_14(db: AnyConnection) -> None:
+    db.execute("CREATE TABLE t (a, b)")
+    message = r"^Binding 1 \(':a'\) is a named parameter, .* Starting with Python 3.14 an sqlite3.ProgrammingError"
+    with pytest.warns(DeprecationWarning, match=message) as caught:
+        assert db.execute("SELECT :a, @b, :a", (1, "x")).fetchall() == [(1, "x", 1)]
+    assert [str(warning.message)[:16] for warning in caught] == ["Binding 1 (':a')", "Binding 2 ('@b')"]
+    assert caught[0].filename == __file__
+    with pytest.warns(DeprecationWarning, match=message):
+        db.executemany("INSERT INTO t VALUES (:a, :b)", [(1, 2), (3, 4)])
+    assert db.execute("SELECT a, b FROM t ORDER BY a").fetchall() == [(1, 2), (3, 4)]
+
+
+@pytest.mark.skipif(sys.version_info >= (3, 14), reason="an error since 3.14: the test above")
+@pytest.mark.parametrize("sql", ["SELECT ?, :a", "SELECT :a, ?", "SELECT ?1, :a"])
+def test_mixed_placeholders_with_a_sequence_before_3_14(db: AnyConnection, backend: str, sql: str) -> None:
+    if backend == "remote":  # Hrana can't send positional and named args together
+        with pytest.raises(sqlite3.ProgrammingError, match="is a named parameter, but you supplied a sequence"):
+            db.execute(sql, (1, 2))
+    else:
+        with pytest.warns(DeprecationWarning, match="is a named parameter, but you supplied a sequence"):
+            assert db.execute(sql, (1, 2)).fetchall() == [(1, 2)]
 
 
 @pytest.mark.parametrize(("sql", "index"), [("SELECT ?", 1), ("SELECT :a, ?", 2), ("SELECT ?2", 1)])

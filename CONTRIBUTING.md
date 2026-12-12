@@ -85,7 +85,7 @@ Every commit runs [pre-commit](https://pre-commit.com/) ([.pre-commit-config.yam
 Install pre-commit and gitleaks once, then `pre-commit install` in your clone.
 
 CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs on every pull request and every push to `main`, on
-Python 3.14 and 3.15, against a `libsql-server` service container. Merge only when it's green:
+Python 3.12 to 3.15, against a `libsql-server` service container. Merge only when it's green:
 
 | What | Command |
 |---|---|
