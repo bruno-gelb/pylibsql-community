@@ -8,7 +8,7 @@ license-files = ["LICENSE"]
 authors = [
     { name = "Bruno Gelb", email = "bruno@gelb.dev" }
 ]
-requires-python = ">=3.14"
+requires-python = ">=3.12"
 dependencies = [
     "httpx>=0.28.1",
 ]
@@ -19,6 +19,8 @@ classifiers = [
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
     "Programming Language :: Python :: 3.15",
     "Programming Language :: SQL",
@@ -50,7 +52,7 @@ module-name = "pylibsql"
 
 [tool.ruff]
 line-length = 120
-target-version = "py314"
+target-version = "py312"
 
 [tool.ruff.lint]
 # the defaults (pyflakes, pycodestyle errors) plus imports sorted, pyupgrade, bugbear and bandit (security)

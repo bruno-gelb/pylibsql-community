@@ -7,7 +7,10 @@ and `bind()` checks the parameters against it with sqlite3's errors, adapts each
 """
 
 import base64
+import os
 import sqlite3
+import sys
+import warnings
 from collections.abc import Callable
 from typing import Any
 
@@ -16,6 +19,9 @@ from pylibsql import _hrana as hrana
 type Placeholders = list[str | None]
 """The statement's parameters by index (index 1 first): the name as written (":a", "@a", "$a", "?2"), or None for a
 nameless `?` and for an index no placeholder takes."""
+
+_PACKAGE = os.path.dirname(__file__) + os.sep
+"""Warnings skip the frames in here, so they point at the caller's line."""
 
 _BASE_TYPES = (int, float, str, bytearray)
 
@@ -183,6 +189,10 @@ def bind(sql: str, parameters: object) -> tuple[list[hrana.Json], dict[str, hran
 
     A sequence gives positional args, one per index; a dict gives named args, under each name as the SQL writes it
     (libsql-server binds a named placeholder only by its name).
+
+    A sequence for named placeholders is an error since Python 3.14. Before, sqlite3 warns and binds it by position,
+    and so does this, if every placeholder is named: Hrana has no way to send positional and named args together, so
+    a mix is refused on every Python.
     """
     is_dict = isinstance(parameters, dict)
     if not is_dict and not hasattr(type(parameters), "__getitem__"):
@@ -213,14 +223,28 @@ def bind(sql: str, parameters: object) -> tuple[list[hrana.Json], dict[str, hran
             f"{supplied} supplied."
         )
     args: list[hrana.Json] = []
+    by_name: dict[str, hrana.Json] = {}
+    bind_by_name = sys.version_info < (3, 14) and all(name is not None and name[0] != "?" for name in wanted)
     for index, name in enumerate(wanted, start=1):
-        if name is not None and not name.startswith("?"):
-            raise sqlite3.ProgrammingError(
+        is_named = name is not None and not name.startswith("?")
+        if is_named:
+            message = (
                 f"Binding {index} ('{name}') is a named parameter, but you supplied a sequence which requires "
                 "nameless (qmark) placeholders."
             )
-        args.append(_encode(index, adapt(parameters[index - 1])))  # ty: ignore[not-subscriptable]
-    return args, {}
+            if not bind_by_name:
+                raise sqlite3.ProgrammingError(message)
+            warnings.warn(
+                f"{message} Starting with Python 3.14 an sqlite3.ProgrammingError will be raised.",
+                DeprecationWarning,
+                skip_file_prefixes=(_PACKAGE,),
+            )
+        value = _encode(index, adapt(parameters[index - 1]))  # ty: ignore[not-subscriptable]
+        if is_named:
+            by_name[name] = value
+        else:
+            args.append(value)
+    return args, by_name
 
 
 def _adapter() -> Callable[[object], object]:

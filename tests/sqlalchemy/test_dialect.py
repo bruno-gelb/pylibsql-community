@@ -1,5 +1,7 @@
 """The SQLAlchemy dialect: `sqlite+libsql://` URLs, the engine, the ORM and SQLite's upsert, on libsql-server."""
 
+from __future__ import annotations
+
 import sqlite3
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor

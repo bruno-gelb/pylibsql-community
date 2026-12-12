@@ -6,6 +6,8 @@ Wire structures stay plain dicts (they go straight into the JSON body); what com
 dataclasses below, with values already turned into Python objects.
 """
 
+from __future__ import annotations
+
 import base64
 import math
 import sqlite3

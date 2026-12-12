@@ -1,5 +1,7 @@
 """The DB-API cursor of a remote connection: runs statements on the connection's stream and hands out their rows."""
 
+from __future__ import annotations
+
 import operator
 import sqlite3
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence

@@ -19,7 +19,7 @@ that was never released on PyPI: this package is a separate, pure-Python driver 
 
 ## Install
 
-On PyPI as `pylibsql-community`, imported as `pylibsql`. Python 3.14 or newer; the only dependency is
+On PyPI as `pylibsql-community`, imported as `pylibsql`. Python 3.12 or newer; the only dependency is
 [httpx](https://www.python-httpx.org/).
 
 ```sh
@@ -203,6 +203,11 @@ server: `detect_types` and converters, and a `factory`.
   sqlite3 runs the statements before the error. In a script, the syntax error may name the token after the `;`.
 - **A lone word in a script is skipped:** after a script's first statement, the server skips a statement that is a
   single word or number (`asdf;`) and runs the rest; sqlite3 raises a syntax error.
+- **Before Python 3.14, a sequence for named placeholders** (`execute("SELECT :a", (1,))`) works with a
+  `DeprecationWarning`, as in that Python's sqlite3, but only if every placeholder is named: mixed with `?`, it raises
+  the `ProgrammingError` that sqlite3 raises since 3.14.
+- **On Python 3.12, sizes are checked as in 3.13:** a negative size for `fetchmany()` or `arraysize` raises
+  `ValueError`, and `fetchmany(0)` returns no rows, where 3.12's sqlite3 returns all of them.
 - **TCL-style parameter names** (`$a::b`, `$a(b)`) are refused.
 - **Text that isn't valid UTF-8** (made with `CAST(? AS TEXT)` or `||` from bytes) can't be returned: the request
   fails with `OperationalError`. sqlite3 hands such text to `text_factory`. Keep bytes as BLOBs.
@@ -252,7 +257,7 @@ pre-commit install     # gitleaks, ruff and ty on every commit
 ```
 
 The tests that need a server skip when none is running. Point them at another one with `PYLIBSQL_TEST_URL`
-(`PYLIBSQL_TEST_AUTH_URL` for the one with auth). CI runs everything on Python 3.14 and 3.15 against the same server
+(`PYLIBSQL_TEST_AUTH_URL` for the one with auth). CI runs everything on Python 3.12 to 3.15 against the same server
 image.
 
 How to contribute (issues, branches, commits, checks, releases) is in [CONTRIBUTING.md](CONTRIBUTING.md); changes
