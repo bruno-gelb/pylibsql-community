@@ -29,9 +29,10 @@ classifiers = [
     "Typing :: Typed",
 ]
 
-# `create_engine("sqlite+libsql://...")`; sqlalchemy-libsql registers the same name, so have only one of them installed
+# `create_engine("sqlite+libsql://...")` and `create_async_engine("sqlite+aiolibsql://...")`; sqlalchemy-libsql registers the first name too, so have only one of them installed
 [project.entry-points."sqlalchemy.dialects"]
 "sqlite.libsql" = "pylibsql.sqlalchemy:SQLiteDialect_libsql"
+"sqlite.aiolibsql" = "pylibsql.sqlalchemy:SQLiteDialect_aiolibsql"
 
 [project.urls]
 Homepage = "https://github.com/bruno-gelb/pylibsql-community"
@@ -39,7 +40,7 @@ Issues = "https://github.com/bruno-gelb/pylibsql-community/issues"
 
 [project.optional-dependencies]
 sqlalchemy = [
-    "sqlalchemy>=2.0",
+    "sqlalchemy[asyncio]>=2.0",
 ]
 
 [build-system]
@@ -71,10 +72,12 @@ markers = [
 
 [dependency-groups]
 dev = [
+    "aiosqlite>=0.22.1",
     "alembic>=1.20.1",
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
     "ruff==0.17.5",
-    "sqlalchemy>=2.0",
+    "sqlalchemy[asyncio]>=2.0",
+    "sqlmodel>=0.0.50",
     "ty==1.1.0",
 ]

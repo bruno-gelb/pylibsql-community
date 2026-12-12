@@ -10,6 +10,12 @@ versions follow [Semantic Versioning](https://semver.org/).
 - `aconnect()`: the same connection for asyncio, on `httpx.AsyncClient`, without threads. `AsyncConnection` and
   `AsyncCursor` behave like `Connection` and `Cursor`, with the calls awaited; `set_autocommit()`,
   `set_isolation_level()` and `total_changes()` are methods there. For server URLs only.
+- An async SQLAlchemy dialect: `create_async_engine("sqlite+aiolibsql://...")`, on `aconnect()`, for `AsyncSession`,
+  SQLModel and Alembic's `async` template. Local files work through `aiosqlite`, if it is installed.
+
+### Changed
+
+- The `sqlalchemy` extra installs `sqlalchemy[asyncio]`, which adds `greenlet`: the async dialect needs it.
 
 ### Fixed
 

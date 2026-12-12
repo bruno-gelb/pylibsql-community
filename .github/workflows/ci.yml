@@ -76,6 +76,10 @@ jobs:
         working-directory: compliance
         run: uv run --locked pytest --dburi sqlite+libsql://127.0.0.1:8080
 
+      - name: sqlalchemy compliance suite (async)
+        working-directory: compliance
+        run: uv run --locked pytest --dburi sqlite+aiolibsql://127.0.0.1:8080
+
   # The "tests" and "coverage" badges in the README. After every push to main that passes the checks, runs pytest once
   # more against the same libSQL server, counts the tests that passed and measures how much of src/pylibsql they
   # cover, and writes both as shields.io endpoint files to the `badges` branch. That branch holds only those two files

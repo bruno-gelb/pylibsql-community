@@ -94,6 +94,7 @@ Python 3.12 to 3.15, against a `libsql-server` service container. Merge only whe
 | Types | `uv run ty check` |
 | Tests | `uv run pytest` (with `docker compose up -d` for the server) |
 | SQLAlchemy's dialect compliance suite | `cd compliance && uv run pytest` |
+| The same on the async dialect | `cd compliance && uv run pytest --dburi sqlite+aiolibsql://127.0.0.1:8080` |
 
 Without a server the remote tests skip; in CI, `PYLIBSQL_REQUIRE_SERVER` makes them fail instead. The tools are
 pinned in `pyproject.toml`, the same versions as the pre-commit hooks: bump them together.
@@ -110,7 +111,7 @@ base anything on that branch.
   `sqlite3` behavior pylibsql takes on gets a test here, through the `connect` and `db` fixtures in
   [tests/conftest.py](tests/conftest.py).
 - `tests/remote/`: what only a server has: streams, limits, threads, timeouts, where it differs from `sqlite3`.
-- `tests/sqlalchemy/`: the dialect and Alembic, against the server.
+- `tests/sqlalchemy/`: the dialects and Alembic, against the server.
 
 Each remote test starts on an empty database. Write probes and scratch scripts outside the repository: SQL like
 `ATTACH 'x.db'` or `VACUUM INTO` creates files where it runs.
