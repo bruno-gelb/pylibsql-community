@@ -5,6 +5,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-12
+
+Python 3.12 and 3.13, not only 3.14 and newer.
+
 ### Added
 
 - Python 3.12 and 3.13 are supported. A sequence for named placeholders works there with a `DeprecationWarning`, as
@@ -65,7 +69,8 @@ The first usable release.
 
 - The package name on PyPI. No code yet.
 
-[Unreleased]: https://github.com/bruno-gelb/pylibsql-community/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/bruno-gelb/pylibsql-community/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/bruno-gelb/pylibsql-community/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/bruno-gelb/pylibsql-community/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/bruno-gelb/pylibsql-community/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/bruno-gelb/pylibsql-community/compare/v0.0.1...v0.1.0
